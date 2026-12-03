@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -1399,7 +1400,7 @@ func TestApplySafeguards(t *testing.T) {
 	stop := test.NewStop(t)
 	c.RunAndWait(stop)
 	d := &DeploymentController{
-		clients:     map[schema.GroupVersionResource]getter{},
+		clients:     map[schema.GroupVersionResource]Getter{},
 		deployments: kclient.New[*appsv1.Deployment](c),
 		patcher: func(gvr schema.GroupVersionResource, name string, namespace string, data []byte, subresources ...string) error {
 			return nil // mock patcher
@@ -1605,4 +1606,70 @@ func TestDeploymentControllerWaitsForPushContext(t *testing.T) {
 	assert.EventuallyEqual(t, func() bool { return reconciles.Load() >= 1 }, true,
 		retry.Timeout(time.Second*5),
 		retry.Message("expected reconciliation after PushContext became ready, but none occurred"))
+}
+
+// TestExtractServicePortsUniqueNames proves listener names that sanitize to the same Service port
+// name still produce unique port names. ListenerName allows periods and 253 characters; Service
+// port names allow neither, so "web.a"/"web-a" or names differing only past character 63 collide
+// after sanitizing. Duplicate port names make the entire Service invalid, so one colliding listener
+// blocks every unpublished port on the Gateway.
+func TestExtractServicePortsUniqueNames(t *testing.T) {
+	long := strings.Repeat("a", 63)
+	gw := k8s.Gateway{
+		Spec: k8s.GatewaySpec{
+			Listeners: []k8s.Listener{
+				{Name: "web.a", Port: 80, Protocol: k8s.HTTPProtocolType},
+				{Name: "web-a", Port: 81, Protocol: k8s.HTTPProtocolType},
+				{Name: k8s.SectionName(long + "-first"), Port: 82, Protocol: k8s.HTTPProtocolType},
+				{Name: k8s.SectionName(long + "-second"), Port: 83, Protocol: k8s.HTTPProtocolType},
+			},
+		},
+	}
+	ports := extractServicePorts(gw, nil)
+	seen := map[string]int32{}
+	for _, p := range ports {
+		if prev, ok := seen[p.Name]; ok {
+			t.Fatalf("duplicate Service port name %q for ports %d and %d; a Service with duplicate port names is rejected entirely", p.Name, prev, p.Port)
+		}
+		if len(p.Name) > 63 {
+			t.Fatalf("port name %q exceeds 63 characters", p.Name)
+		}
+		seen[p.Name] = p.Port
+	}
+	if len(ports) != 5 { // status-port + 4 listeners
+		t.Fatalf("expected 5 ports, got %d", len(ports))
+	}
+}
+
+func TestExtractServicePortsStableAcrossListenerSetOrder(t *testing.T) {
+	cases := []struct {
+		name string
+		a, b k8s.Listener
+	}{
+		{
+			name: "different names, same port",
+			a:    k8s.Listener{Name: "a-host", Port: 443, Protocol: k8s.HTTPSProtocolType},
+			b:    k8s.Listener{Name: "b-host", Port: 443, Protocol: k8s.HTTPSProtocolType},
+		},
+		{
+			name: "same name, different ports",
+			a:    k8s.Listener{Name: "web", Port: 80, Protocol: k8s.HTTPSProtocolType},
+			b:    k8s.Listener{Name: "web", Port: 443, Protocol: k8s.HTTPSProtocolType},
+		},
+		{
+			name: "same name and port, different protocols",
+			a:    k8s.Listener{Name: "web", Port: 443, Protocol: k8s.HTTPProtocolType},
+			b:    k8s.Listener{Name: "web", Port: 443, Protocol: k8s.HTTPSProtocolType},
+		},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := k8s.Gateway{}
+			first := extractServicePorts(gw, []k8s.Listener{tt.a, tt.b})
+			second := extractServicePorts(gw, []k8s.Listener{tt.b, tt.a})
+			if !reflect.DeepEqual(first, second) {
+				t.Fatalf("ports depend on listener set order: %v vs %v", first, second)
+			}
+		})
+	}
 }

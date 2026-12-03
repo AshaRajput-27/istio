@@ -326,6 +326,10 @@ func ExtractLoadAssignments(cla []*endpoint.ClusterLoadAssignment) map[string][]
 
 func ExtractListenerAddresses(l *listener.Listener) []string {
 	res := []string{}
+	if l.Address == nil {
+		// Internal listeners have no address.
+		return res
+	}
 	res = append(res, addressToString(l.Address, nil))
 	for _, aa := range l.AdditionalAddresses {
 		res = append(res, addressToString(aa.Address, nil))
@@ -495,7 +499,7 @@ func DumpList[T any](t test.Failer, protoList []T) []string {
 
 func Dump(t test.Failer, p proto.Message) string {
 	v := reflect.ValueOf(p)
-	if p == nil || (v.Kind() == reflect.Ptr && v.IsNil()) {
+	if p == nil || (v.Kind() == reflect.Pointer && v.IsNil()) {
 		return "nil"
 	}
 	s, err := protomarshal.ToJSONWithIndent(p, "  ")

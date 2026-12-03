@@ -79,6 +79,7 @@ type BackendPolicy struct {
 	Target       TypedNamespacedName
 	Host         string
 	SectionName  *string
+	Port         *uint32
 	TLS          *networking.ClientTLSSettings
 	LoadBalancer *networking.LoadBalancerSettings
 	RetryBudget  *networking.TrafficPolicy_RetryBudget
@@ -123,6 +124,7 @@ var TypedNamespacedNamePerHostIndexCollectionFunc = krt.WithIndexCollectionFromS
 func (b BackendPolicy) Equals(other BackendPolicy) bool {
 	return b.Source == other.Source &&
 		ptr.Equal(b.SectionName, other.SectionName) &&
+		ptr.Equal(b.Port, other.Port) &&
 		protoconv.Equals(b.TLS, other.TLS) &&
 		protoconv.Equals(b.LoadBalancer, other.LoadBalancer) &&
 		protoconv.Equals(b.RetryBudget, other.RetryBudget)
@@ -133,6 +135,7 @@ func (b BackendPolicy) Equals(other BackendPolicy) bool {
 func DestinationRuleCollection(
 	trafficPolicies krt.Collection[*gatewayx.XBackendTrafficPolicy],
 	tlsPolicies krt.Collection[*gw.BackendTLSPolicy],
+	backends krt.Collection[*gatewayx.XBackend],
 	ancestors krt.Index[TypedNamespacedName, AncestorBackend],
 	references *gatewaycommon.ReferenceSet,
 	domainSuffix string,
@@ -141,17 +144,22 @@ func DestinationRuleCollection(
 	opts krt.OptionsBuilder,
 ) krt.Collection[config.Config] {
 	trafficPolicyStatus, backendTrafficPolicies := BackendTrafficPolicyCollection(trafficPolicies, references, domainSuffix, opts)
-	status.RegisterStatus(c.status, trafficPolicyStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+	status.RegisterStatus(c.status, trafficPolicyStatus, GetStatus)
 
 	// TODO: BackendTrafficPolicy should also probably use ancestorCollection. However, its still up for debate in the
 	// Gateway API community if having the Gateway as an ancestor ref is required or not; we would prefer it to not be if possible.
 	// Until conformance requires it, for now we skip it.
 	ancestorCollection := ancestors.AsCollection(append(opts.WithName("AncestorBackend"), TypedNamespacedNameIndexCollectionFunc)...)
 	tlsPolicyStatus, backendTLSPolicies := BackendTLSPolicyCollection(tlsPolicies, ancestorCollection, references, domainSuffix, opts)
-	status.RegisterStatus(c.status, tlsPolicyStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+	status.RegisterStatus(c.status, tlsPolicyStatus, GetStatus)
+
+	backendResourceStatus, backendResourcePolicies := BackendResourcePolicyCollection(backends, ancestorCollection, references, opts)
+	status.RegisterStatus(c.status, backendResourceStatus, GetStatus)
 
 	// We need to merge these by hostname into a single DR
-	allPolicies := krt.JoinCollection([]krt.Collection[BackendPolicy]{backendTrafficPolicies, backendTLSPolicies}, opts.WithName("AllBackendPolicies")...)
+	allPolicies := krt.JoinCollection(
+		[]krt.Collection[BackendPolicy]{backendTrafficPolicies, backendTLSPolicies, backendResourcePolicies},
+		opts.WithName("AllBackendPolicies")...)
 	byTargetAndHost := krt.NewIndex(allPolicies, "targetAndHost", func(o BackendPolicy) []TypedNamespacedNamePerHost {
 		return []TypedNamespacedNamePerHost{{Target: o.Target, Host: o.Host}}
 	})
@@ -181,10 +189,19 @@ func DestinationRuleCollection(
 				TrafficPolicy: &networking.TrafficPolicy{},
 			}
 			portLevelSettings := make(map[string]*networking.TrafficPolicy_PortTrafficPolicy)
+			numberedPortSettings := make(map[uint32]*networking.TrafficPolicy_PortTrafficPolicy)
 			parents := make([]string, 0, len(pols))
 			for _, pol := range pols {
 				if pol.TLS != nil {
-					if pol.SectionName != nil {
+					if pol.Port != nil {
+						// Port-specific TLS setting with a resolved port number.
+						if _, exists := numberedPortSettings[*pol.Port]; !exists {
+							numberedPortSettings[*pol.Port] = &networking.TrafficPolicy_PortTrafficPolicy{
+								Port: &networking.PortSelector{Number: *pol.Port},
+								Tls:  pol.TLS,
+							}
+						}
+					} else if pol.SectionName != nil {
 						// Port-specific TLS setting
 						portName := *pol.SectionName
 						if _, exists := portLevelSettings[portName]; !exists {
@@ -271,6 +288,19 @@ func DestinationRuleCollection(
 				}
 				spec.TrafficPolicy.PortLevelSettings = append(spec.TrafficPolicy.PortLevelSettings, portPolicy)
 			}
+			for _, portPolicy := range numberedPortSettings {
+				spec.TrafficPolicy.PortLevelSettings = append(spec.TrafficPolicy.PortLevelSettings, portPolicy)
+			}
+			// Port level settings do not inherit retryBudget, but a BackendTrafficPolicy budget applies to every port.
+			if spec.TrafficPolicy.RetryBudget != nil {
+				for _, portPolicy := range spec.TrafficPolicy.PortLevelSettings {
+					portPolicy.RetryBudget = spec.TrafficPolicy.RetryBudget
+				}
+			}
+			spec.TrafficPolicy.PortLevelSettings = slices.SortBy(spec.TrafficPolicy.PortLevelSettings,
+				func(p *networking.TrafficPolicy_PortTrafficPolicy) uint32 {
+					return p.GetPort().GetNumber()
+				})
 
 			return &config.Config{
 				Meta: config.Meta{
@@ -286,6 +316,201 @@ func DestinationRuleCollection(
 		}, opts.WithName("BackendPolicyMerged")...,
 	)
 	return merged
+}
+
+func BackendResourcePolicyCollection(
+	backends krt.Collection[*gatewayx.XBackend],
+	ancestors krt.Collection[krt.IndexObject[TypedNamespacedName, AncestorBackend]],
+	references *gatewaycommon.ReferenceSet,
+	opts krt.OptionsBuilder,
+) (krt.StatusCollection[*gatewayx.XBackend, gatewayx.BackendStatus], krt.Collection[BackendPolicy]) {
+	return krt.NewStatusManyCollection(
+		backends,
+		func(ctx krt.HandlerContext, i *gatewayx.XBackend) (*gatewayx.BackendStatus, []BackendPolicy) {
+			status := i.Status.DeepCopy()
+			res := make([]BackendPolicy, 0, 1)
+
+			conds := map[string]*condition{
+				string(gw.PolicyConditionAccepted): {
+					reason:  string(gw.PolicyReasonAccepted),
+					message: "Configuration is valid",
+				},
+				string(gw.BackendTLSPolicyConditionResolvedRefs): {
+					reason:  string(gw.BackendTLSPolicyReasonResolvedRefs),
+					message: "Configuration is valid",
+				},
+			}
+
+			self := TypedNamespacedName{
+				NamespacedName: config.NamespacedName(i),
+				Kind:           kind.XBackend,
+			}
+
+			if i.Spec.Type != gatewayx.BackendTypeExternalHostname || i.Spec.ExternalHostname == nil {
+				conds[string(gw.PolicyConditionAccepted)].error = &ConfigError{
+					Reason:  string(gw.PolicyReasonInvalid),
+					Message: fmt.Sprintf("unsupported backend type: %s", i.Spec.Type),
+				}
+			} else if tls := backendResourceTLSSettings(ctx, i, conds, references); tls != nil {
+				res = append(res, BackendPolicy{
+					Source:       self,
+					Target:       self,
+					Host:         string(i.Spec.ExternalHostname.Hostname),
+					Port:         new(uint32(i.Spec.Port.Number)),
+					TLS:          tls,
+					CreationTime: i.CreationTimestamp.Time,
+				})
+			}
+
+			gateways := sets.New[types.NamespacedName]()
+			for _, ab := range krt.FetchIndexObjects(ctx, ancestors, self) {
+				gateways.Insert(ab.Gateway)
+			}
+			gwl := slices.SortBy(gateways.UnsortedList(), types.NamespacedName.String)
+			ancestorStatus := make([]gatewayx.BackendAncestorStatus, 0, len(gwl)+1)
+			// We add a status for Backend (for mesh), and for each Gateway
+			meshPR := gw.ParentReference{
+				Group: new(gw.Group(gvk.XBackend.Group)),
+				Kind:  new(gw.Kind(gvk.XBackend.Kind)),
+				Name:  gw.ObjectName(i.Name),
+			}
+			ancestorStatus = append(ancestorStatus,
+				setBackendAncestorStatus(meshPR, status, i.Generation, conds, constants.ManagedGatewayMeshController))
+			for _, g := range gwl {
+				pr := gw.ParentReference{
+					Group:     new(gw.Group(gvk.KubernetesGateway.Group)),
+					Kind:      new(gw.Kind(gvk.KubernetesGateway.Kind)),
+					Namespace: new(gw.Namespace(g.Namespace)),
+					Name:      gw.ObjectName(g.Name),
+				}
+				ancestorStatus = append(ancestorStatus,
+					setBackendAncestorStatus(pr, status, i.Generation, conds, gw.GatewayController(features.ManagedGatewayController)))
+			}
+			status.Ancestors = mergeBackendAncestors(status.Ancestors, ancestorStatus)
+
+			return status, res
+		},
+		opts.WithName("XBackend")...,
+	)
+}
+
+func backendResourceTLSSettings(
+	ctx krt.HandlerContext,
+	i *gatewayx.XBackend,
+	conds map[string]*condition,
+	references *gatewaycommon.ReferenceSet,
+) *networking.ClientTLSSettings {
+	if i.Spec.TLS == nil {
+		return nil
+	}
+
+	validation := ptr.OrEmpty(i.Spec.TLS.Validation)
+	mode := networking.ClientTLSSettings_SIMPLE
+
+	switch i.Spec.TLS.Mode {
+	case gatewayx.BackendTLSModeClientAndServer:
+		// TODO(ericdbishop): resolve mTLS support for backend TLS settings.
+		conds[string(gw.PolicyConditionAccepted)].error = &ConfigError{
+			Reason:  string(gw.PolicyReasonInvalid),
+			Message: "unsupported ClientAndServer TLS mode: Istio does not support client certificates on backend",
+		}
+		return nil
+	case gatewayx.BackendTLSModeServerOnly:
+	case gatewayx.BackendTLSModeNone:
+		return nil
+	default:
+		conds[string(gw.PolicyConditionAccepted)].error = &ConfigError{
+			Reason:  string(gw.PolicyReasonInvalid),
+			Message: fmt.Sprintf("unsupported TLS mode: %q", i.Spec.TLS.Mode),
+		}
+		return nil
+	}
+
+	tls := &networking.ClientTLSSettings{
+		Mode:            mode,
+		Sni:             string(validation.Hostname),
+		SubjectAltNames: backendTLSSubjectAltNames(validation),
+	}
+	if tls.Sni == "" {
+		// XBackend's validation field is optional, so Hostname may be unset.
+		tls.Sni = string(i.Spec.ExternalHostname.Hostname)
+	}
+	tls.CredentialName = getBackendTLSCredentialName(ctx, validation, i.Namespace, conds, references)
+
+	return tls
+}
+
+// backendTLSSubjectAltNames returns the names the backend certificate must match. Gateway API authenticates the
+// backend against Hostname unless SubjectAltNames are set, in which case Hostname is only used as SNI.
+func backendTLSSubjectAltNames(validation gw.BackendTLSPolicyValidation) []string {
+	if features.EnableGatewayAPITLSHostnameValidation {
+		if len(validation.SubjectAltNames) == 0 {
+			if validation.Hostname == "" {
+				return nil
+			}
+			return []string{string(validation.Hostname)}
+		}
+	}
+	return slices.MapFilter(validation.SubjectAltNames, func(e gw.SubjectAltName) *string {
+		switch e.Type {
+		case gw.HostnameSubjectAltNameType:
+			return ptr.Of(string(e.Hostname))
+		case gw.URISubjectAltNameType:
+			return ptr.Of(string(e.URI))
+		}
+		return nil
+	})
+}
+
+// setBackendAncestorStatus mirrors setAncestorStatus.
+// TODO(ericdbishop): Reduce code duplication across Backend ancestor and Policy ancestor helper functions.
+func setBackendAncestorStatus(
+	pr gw.ParentReference,
+	status *gatewayx.BackendStatus,
+	generation int64,
+	conds map[string]*condition,
+	controller gw.GatewayController,
+) gatewayx.BackendAncestorStatus {
+	currentAncestor := slices.FindFunc(status.Ancestors, func(ex gatewayx.BackendAncestorStatus) bool {
+		return parentRefEqual(ex.AncestorRef, pr)
+	})
+	var currentConds []metav1.Condition
+	if currentAncestor != nil {
+		currentConds = currentAncestor.Conditions
+	}
+	return gatewayx.BackendAncestorStatus{
+		AncestorRef:    pr,
+		ControllerName: controller,
+		Conditions:     gatewaycommon.SetResourceConditions(generation, currentConds, toSharedConditions(conds)),
+	}
+}
+
+// mergeBackendAncestors mirrors mergeAncestors, but allows for a maximum of 32 ancestors for BackendStatus rather than 16.
+func mergeBackendAncestors(existing, incoming []gatewayx.BackendAncestorStatus) []gatewayx.BackendAncestorStatus {
+	n := 0
+	for _, x := range existing {
+		if !outControllers.Contains(x.ControllerName) {
+			// Keep it as-is
+			existing[n] = x
+			n++
+			continue
+		}
+		replacement := slices.IndexFunc(incoming, func(status gatewayx.BackendAncestorStatus) bool {
+			return parentRefEqual(status.AncestorRef, x.AncestorRef)
+		})
+		if replacement != -1 {
+			// We found a replacement!
+			existing[n] = incoming[replacement]
+			incoming = slices.Delete(incoming, replacement)
+			n++
+		}
+		// Else, do nothing and it will be filtered
+	}
+	existing = existing[:n]
+	// Add all remaining ones.
+	existing = append(existing, incoming...)
+	// There is a max of 32
+	return existing[:min(len(existing), 32)]
 }
 
 func BackendTLSPolicyCollection(
@@ -334,15 +559,7 @@ func BackendTLSPolicyCollection(
 			},
 		}
 		tls.Sni = string(s.Validation.Hostname)
-		tls.SubjectAltNames = slices.MapFilter(s.Validation.SubjectAltNames, func(e gw.SubjectAltName) *string {
-			switch e.Type {
-			case gw.HostnameSubjectAltNameType:
-				return ptr.Of(string(e.Hostname))
-			case gw.URISubjectAltNameType:
-				return ptr.Of(string(e.URI))
-			}
-			return nil
-		})
+		tls.SubjectAltNames = backendTLSSubjectAltNames(s.Validation)
 		tls.CredentialName = getBackendTLSCredentialName(ctx, s.Validation, i.Namespace, conds, references)
 
 		// In ancestor status, we need to report for Service (for mesh) and for each relevant Gateway.
@@ -581,6 +798,7 @@ func BackendTrafficPolicyCollection(
 		var unsupported []string
 		// TODO(https://github.com/istio/istio/issues/55839): implement i.Spec.SessionPersistence.
 		// This will need to map into a StatefulSession filter which Istio doesn't currently support on DestinationRule
+		//nolint:staticcheck // SA1019: deprecated, but users can still set it, so we must report it as unsupported
 		if i.Spec.SessionPersistence != nil {
 			unsupported = append(unsupported, "sessionPersistence")
 		}
@@ -744,6 +962,27 @@ func mergeAncestors(existing []gw.PolicyAncestorStatus, incoming []gw.PolicyAnce
 	return existing[:min(len(existing), 16)]
 }
 
+// mergeLivePolicyStatus is applied when writing status. The desired status was computed from a snapshot of the object,
+// so entries owned by other controllers (such as agentgateway) in it may be stale by the time it is written. Take only
+// our own entries from the desired status and merge them onto the live status, so we never write back another
+// controller's old entries.
+func mergeLivePolicyStatus(live, desired any) any {
+	l, ok := live.(*gw.PolicyStatus)
+	if !ok || l == nil {
+		return desired
+	}
+	d, ok := desired.(*gw.PolicyStatus)
+	if !ok || d == nil {
+		return desired
+	}
+	ours := slices.Filter(d.Ancestors, func(a gw.PolicyAncestorStatus) bool {
+		return outControllers.Contains(a.ControllerName)
+	})
+	out := d.DeepCopy()
+	out.Ancestors = mergeAncestors(slices.Clone(l.Ancestors), ours)
+	return out
+}
+
 // btlsIsConflicted checks if this BackendTLSPolicy is conflicted by a higher-priority policy targeting the same backend.
 // In case it is conflicted, it also returns the policy name with higher priority
 func btlsIsConflicted(
@@ -793,7 +1032,7 @@ func btlsTargetRefEqual(a, b gw.LocalPolicyTargetReferenceWithSectionName) bool 
 }
 
 func generateDRName(target TypedNamespacedName, host string) string {
-	if target.Kind == kind.ServiceEntry {
+	if target.Kind == kind.ServiceEntry || target.Kind == kind.XBackend {
 		return target.Name + "~" + strings.ReplaceAll(host, ".", "-") + "~" + constants.KubernetesGatewayName
 	}
 	return target.Name + "~" + constants.KubernetesGatewayName

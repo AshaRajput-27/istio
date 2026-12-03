@@ -17,6 +17,7 @@
 package helmupgrade
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/Masterminds/semver/v3"
@@ -34,7 +35,12 @@ var (
 	nMinusTwoVersion         string
 )
 
-const imageToCheck = "registry.istio.io/release/pilot"
+// imageToCheck is the image we probe to find out whether a minor version has been released yet.
+//
+// It has to live on Docker Hub, the only registry that has every release.
+// Probing an incomplete mirror could report published releases as missing,
+// causing the tests to run one minor version further back than their names say.
+const imageToCheck = "docker.io/istio/pilot"
 
 func initVersions(ctx resource.Context) error {
 	versionFromFile, err := env.ReadVersion()
@@ -48,20 +54,43 @@ func initVersions(ctx resource.Context) error {
 	}
 
 	currentVersion = v.String()
-	previousVersion := semver.New(v.Major(), v.Minor()-1, v.Patch(), v.Prerelease(), v.Metadata())
+	previousVersion, err := previousMinor(v, 1)
+	if err != nil {
+		return err
+	}
 
 	// If the previous version is not published yet, use the latest one
 	if exists, err := image.Exists(imageToCheck + ":" + previousVersion.String()); err != nil {
 		return err
 	} else if !exists {
-		previousVersion = semver.New(v.Major(), v.Minor()-2, v.Patch(), v.Prerelease(), v.Metadata())
+		if previousVersion, err = previousMinor(v, 2); err != nil {
+			return err
+		}
+	}
+
+	nMinusTwo, err := previousMinor(previousVersion, 1)
+	if err != nil {
+		return err
 	}
 
 	previousSupportedVersion = previousVersion.String()
-	nMinusTwoVersion = semver.New(previousVersion.Major(), previousVersion.Minor()-1, previousVersion.Patch(),
-		previousVersion.Prerelease(), previousVersion.Metadata()).String()
+	nMinusTwoVersion = nMinusTwo.String()
 
 	return nil
+}
+
+// previousMinor returns the first release (x.y.0) of the minor version `back` minors before v.
+// For example, previousMinor(1.33.4, 2) returns 1.31.0.
+//
+// The patch is reset to 0 and any prerelease or build metadata is dropped, because those describe
+// v, not the older minor. A 1.32.4 need not exist if the 1.32 line stopped at 1.32.1, and a tag
+// like 1.32.0-dev was never released at all; either one would make the release check above treat
+// a minor that does exist as missing. x.y.0 is the one release every published minor has.
+func previousMinor(v *semver.Version, back uint64) (*semver.Version, error) {
+	if back > v.Minor() {
+		return nil, fmt.Errorf("cannot go back %d minor versions from %s", back, v)
+	}
+	return semver.New(v.Major(), v.Minor()-back, 0, "", ""), nil
 }
 
 // TestDefaultInPlaceUpgradeFromPreviousMinorRelease tests Istio upgrade using Helm with default options for Istio 1.(n-1)
@@ -124,5 +153,6 @@ func TestInPlaceUpgradeWebhookFailurePolicy(t *testing.T) {
 func TestAmbientStableRevisionLabelsGatewayStatus(t *testing.T) {
 	framework.
 		NewTest(t).
+		RequireKubernetesMinorVersion(31).
 		Run(runMultipleTagsFunc(true, true))
 }

@@ -24,6 +24,7 @@ import (
 	matcher "github.com/cncf/xds/go/xds/type/matcher/v3"
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listener "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	header_mutationv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tls "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -35,6 +36,7 @@ import (
 	networking "istio.io/api/networking/v1alpha3"
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
+	istionetworking "istio.io/istio/pilot/pkg/networking"
 	"istio.io/istio/pilot/pkg/networking/core/listenertest"
 	"istio.io/istio/pilot/pkg/networking/plugin/authz"
 	"istio.io/istio/pilot/pkg/networking/util"
@@ -533,6 +535,7 @@ func TestListenerBuilderPatchListeners(t *testing.T) {
 			lb := &ListenerBuilder{
 				node:                    tt.proxy,
 				push:                    cg.PushContext(),
+				envoyFilterWrapper:      cg.PushContext().EnvoyFilters(tt.proxy),
 				gatewayListeners:        tt.fields.GatewayListeners,
 				inboundListeners:        tt.fields.InboundListeners,
 				outboundListeners:       tt.fields.OutboundListeners,
@@ -1042,6 +1045,37 @@ func TestExtProcExistForInferencePoolEnabledGateway(t *testing.T) {
 	t.Fatal("expected ext proc filter to be added")
 }
 
+// TestNoPanicForGatewayNameLabelWhenGatewayAPIDisabled is a regression test: when
+// PILOT_ENABLE_GATEWAY_API is disabled the GatewayAPIController is nil. A proxy carrying the
+// attacker-settable gateway.networking.k8s.io/gateway-name label must not cause a nil pointer
+// dereference while building its inbound listeners.
+// The vulnerable lookup is not gated by ENABLE_GATEWAY_API_INFERENCE_EXTENSION, so the test runs with
+// feature flag defaults to show the crash is reachable without opting in to inference extensions.
+func TestNoPanicForGatewayNameLabelWhenGatewayAPIDisabled(t *testing.T) {
+	cg := NewConfigGenTest(t, TestOptions{
+		Services: testServices,
+	})
+	proxy := cg.SetupProxy(&model.Proxy{Labels: map[string]string{"gateway.networking.k8s.io/gateway-name": "foo-gateway"}, ConfigNamespace: "not-default"})
+
+	// GatewayAPIController is intentionally left nil (as it is when Gateway API is disabled).
+	if cg.env.PushContext().GatewayAPIController != nil {
+		t.Fatal("test precondition failed: expected nil GatewayAPIController")
+	}
+
+	// Must not panic.
+	lstnrs := cg.Listeners(proxy)
+
+	// No inference pool ext proc filter should be present since there is no controller.
+	for _, l := range lstnrs {
+		for _, fc := range l.GetFilterChains() {
+			_, httpFilters := xdstest.ExtractFilterNames(t, fc)
+			if slices.Contains(httpFilters, wellknown.HTTPExternalProcessing) {
+				t.Fatalf("did not expect ext proc filter on listener %s when GatewayAPIController is nil", l.GetName())
+			}
+		}
+	}
+}
+
 func TestWaypointInternalMultiNetworkAddresses(t *testing.T) {
 	test.SetForTest(t, &features.EnableAmbient, true)
 	test.SetForTest(t, &features.EnableAmbientMultiNetwork, true)
@@ -1223,6 +1257,82 @@ func TestWaypointInternalMultiNetworkAddresses(t *testing.T) {
 				if found[unexpected] {
 					t.Errorf("unexpected VIP %q in IP matcher, got %v", unexpected, found)
 				}
+			}
+		})
+	}
+}
+
+func TestWaypointHTTPFilterTLSExchange(t *testing.T) {
+	test.SetForTest(t, &features.EnableAmbient, true)
+
+	testCases := []struct {
+		name                    string
+		enableMultiNetwork      bool
+		enableTLSProxyHTTPStats bool
+		wantFilter              bool
+	}{
+		{
+			name:                    "enabled",
+			enableMultiNetwork:      true,
+			enableTLSProxyHTTPStats: true,
+			wantFilter:              true,
+		},
+		{
+			name:                    "multi-network disabled",
+			enableMultiNetwork:      false,
+			enableTLSProxyHTTPStats: true,
+			wantFilter:              false,
+		},
+		{
+			name:                    "TLS proxy HTTP metrics disabled",
+			enableMultiNetwork:      true,
+			enableTLSProxyHTTPStats: false,
+			wantFilter:              false,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			test.SetForTest(t, &features.EnableAmbientMultiNetwork, tc.enableMultiNetwork)
+			test.SetForTest(t, &features.EnableAmbientTLSProxyHTTPMetrics, tc.enableTLSProxyHTTPStats)
+
+			svc := &model.Service{
+				Hostname: "svc.default.svc.cluster.local",
+				Attributes: model.ServiceAttributes{
+					Name:      "svc",
+					Namespace: "default",
+				},
+				Ports: model.PortList{{
+					Name:     "http",
+					Port:     80,
+					Protocol: protocol.HTTP,
+				}},
+			}
+			svc.ClusterVIPs.SetAddressesFor("cluster-1", []string{"10.0.0.1"})
+
+			cg := NewConfigGenTest(t, TestOptions{ClusterID: "cluster-1"})
+			proxy := cg.SetupProxy(&model.Proxy{
+				Type:            model.Waypoint,
+				ConfigNamespace: "default",
+				Metadata: &model.NodeMetadata{
+					ClusterID: "cluster-1",
+				},
+			})
+			lb := &ListenerBuilder{push: cg.PushContext(), node: proxy}
+
+			l := lb.buildWaypointInternal(nil, []*model.Service{svc})
+			chainName := model.BuildSubsetKey(model.TrafficDirectionInboundVIP, "http", svc.Hostname, 80)
+			filterChain := xdstest.ExtractFilterChain(chainName, l)
+			if filterChain == nil {
+				t.Fatalf("expected HTTP filter chain %q", chainName)
+			}
+			_, httpFilters := xdstest.ExtractFilterNames(t, filterChain)
+			gotFilter := slices.Contains(httpFilters, "set_tls_filter_exchange")
+			if gotFilter != tc.wantFilter {
+				t.Fatalf("set_tls_filter_exchange present = %v, want %v; filters: %v", gotFilter, tc.wantFilter, httpFilters)
+			}
+			if tc.wantFilter && httpFilters[0] != "set_tls_filter_exchange" {
+				t.Fatalf("set_tls_filter_exchange must be first; filters: %v", httpFilters)
 			}
 		})
 	}
@@ -1508,6 +1618,161 @@ func TestPreserveHeader(t *testing.T) {
 			assert.NoError(t, tt.isExpected(lb.buildHTTPConnectionManager(tt.opts)))
 		})
 	}
+}
+
+const sidecarXFCCFilterName = "istio.sidecar.xfcc_client_identity"
+
+func TestSidecarXFCCClientIdentityFilter(t *testing.T) {
+	cg := NewConfigGenTest(t, TestOptions{})
+	push := cg.PushContext()
+
+	cases := []struct {
+		name       string
+		proxy      *model.Proxy
+		opts       *httpListenerOpts
+		isExpected func(*hcm.HttpConnectionManager) error
+	}{
+		{
+			name: "hbone + APPEND_FORWARD",
+			opts: &httpListenerOpts{
+				hbone: true,
+				class: istionetworking.ListenerClassSidecarInbound,
+				connectionManager: &hcm.HttpConnectionManager{
+					ForwardClientCertDetails: hcm.HttpConnectionManager_APPEND_FORWARD,
+				},
+			},
+			isExpected: expectXFCCAction(core.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD),
+		},
+		{
+			name: "hbone + SANITIZE_SET",
+			opts: &httpListenerOpts{
+				hbone: true,
+				class: istionetworking.ListenerClassSidecarInbound,
+				connectionManager: &hcm.HttpConnectionManager{
+					ForwardClientCertDetails: hcm.HttpConnectionManager_SANITIZE_SET,
+				},
+			},
+			isExpected: expectXFCCAction(core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD),
+		},
+		{
+			name: "hbone + SANITIZE",
+			opts: &httpListenerOpts{
+				hbone: true,
+				class: istionetworking.ListenerClassSidecarInbound,
+				connectionManager: &hcm.HttpConnectionManager{
+					ForwardClientCertDetails: hcm.HttpConnectionManager_SANITIZE,
+				},
+			},
+			isExpected: expectNoXFCC(),
+		},
+		{
+			name: "hbone + FORWARD_ONLY",
+			opts: &httpListenerOpts{
+				hbone: true,
+				class: istionetworking.ListenerClassSidecarInbound,
+				connectionManager: &hcm.HttpConnectionManager{
+					ForwardClientCertDetails: hcm.HttpConnectionManager_FORWARD_ONLY,
+				},
+			},
+			isExpected: expectNoXFCC(),
+		},
+		{
+			name: "non-hbone + APPEND_FORWARD",
+			opts: &httpListenerOpts{
+				hbone: false,
+				class: istionetworking.ListenerClassSidecarInbound,
+				connectionManager: &hcm.HttpConnectionManager{
+					ForwardClientCertDetails: hcm.HttpConnectionManager_APPEND_FORWARD,
+				},
+			},
+			isExpected: expectNoXFCC(),
+		},
+		{
+			name: "hbone + APPEND_FORWARD + outbound",
+			opts: &httpListenerOpts{
+				hbone: true,
+				class: istionetworking.ListenerClassSidecarOutbound,
+				connectionManager: &hcm.HttpConnectionManager{
+					ForwardClientCertDetails: hcm.HttpConnectionManager_APPEND_FORWARD,
+				},
+			},
+			isExpected: expectNoXFCC(),
+		},
+		{
+			name:  "hbone + APPEND_FORWARD + Router",
+			proxy: &model.Proxy{Type: model.Router},
+			opts: &httpListenerOpts{
+				hbone: true,
+				class: istionetworking.ListenerClassSidecarInbound,
+				connectionManager: &hcm.HttpConnectionManager{
+					ForwardClientCertDetails: hcm.HttpConnectionManager_APPEND_FORWARD,
+				},
+			},
+			isExpected: expectNoXFCC(),
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			proxy := cg.SetupProxy(tt.proxy)
+			lb := &ListenerBuilder{
+				push:               push,
+				node:               proxy,
+				authzCustomBuilder: &authz.Builder{},
+				authzBuilder:       &authz.Builder{},
+			}
+			assert.NoError(t, tt.isExpected(lb.buildHTTPConnectionManager(tt.opts)))
+		})
+	}
+}
+
+// expectNoXFCC returns a check that fails if the XFCC synthesis filter is present.
+func expectNoXFCC() func(*hcm.HttpConnectionManager) error {
+	return func(connMgr *hcm.HttpConnectionManager) error {
+		if findXFCCFilter(connMgr) != nil {
+			return fmt.Errorf("did not expect %q filter, but it was added", sidecarXFCCFilterName)
+		}
+		return nil
+	}
+}
+
+// expectXFCCAction returns a check that fails unless the XFCC synthesis filter is
+// present and its request header mutation uses the given append action.
+func expectXFCCAction(want core.HeaderValueOption_HeaderAppendAction) func(*hcm.HttpConnectionManager) error {
+	return func(connMgr *hcm.HttpConnectionManager) error {
+		filter := findXFCCFilter(connMgr)
+		if filter == nil {
+			return fmt.Errorf("expected %q filter, but it was not added", sidecarXFCCFilterName)
+		}
+		hm := &header_mutationv3.HeaderMutation{}
+		if err := filter.GetTypedConfig().UnmarshalTo(hm); err != nil {
+			return fmt.Errorf("failed to unmarshal %q typed config: %v", sidecarXFCCFilterName, err)
+		}
+		muts := hm.GetMutations().GetRequestMutations()
+		if len(muts) != 1 {
+			return fmt.Errorf("expected exactly 1 request mutation, got %d", len(muts))
+		}
+		opt := muts[0].GetAppend()
+		if opt == nil {
+			return fmt.Errorf("expected an append mutation on the XFCC header")
+		}
+		if got := opt.GetHeader().GetKey(); got != "x-forwarded-client-cert" {
+			return fmt.Errorf("expected header key x-forwarded-client-cert, got %q", got)
+		}
+		if got := opt.GetAppendAction(); got != want {
+			return fmt.Errorf("expected append action %v, got %v", want, got)
+		}
+		return nil
+	}
+}
+
+func findXFCCFilter(connMgr *hcm.HttpConnectionManager) *hcm.HttpFilter {
+	for _, f := range connMgr.GetHttpFilters() {
+		if f.GetName() == sidecarXFCCFilterName {
+			return f
+		}
+	}
+	return nil
 }
 
 func TestVirtualOutboundListenerAllowAnyDynamicDNS(t *testing.T) {

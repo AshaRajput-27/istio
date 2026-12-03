@@ -17,13 +17,16 @@ package controller
 import (
 	v1 "k8s.io/api/core/v1"
 
+	"istio.io/api/annotation"
 	"istio.io/api/label"
 	"istio.io/istio/pilot/pkg/model"
 	"istio.io/istio/pilot/pkg/serviceregistry/kube"
 	labelutil "istio.io/istio/pilot/pkg/serviceregistry/util/label"
+	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/config/labels"
 	kubeUtil "istio.io/istio/pkg/kube"
 	"istio.io/istio/pkg/network"
+	"istio.io/istio/pkg/ptr"
 )
 
 // EndpointBuilder is a stateful IstioEndpoint builder with metadata used to build IstioEndpoint
@@ -45,14 +48,18 @@ type EndpointBuilder struct {
 	subDomain string
 	// If in k8s, the node where the pod resides
 	nodeName string
+	// When true, ztunnel traffic interception is set up for the workload, so it supports
+	// receiving HBONE traffic.
+	CapturedByZtunnel bool
 }
 
 func (c *Controller) NewEndpointBuilder(pod *v1.Pod) *EndpointBuilder {
 	var locality, sa, namespace, hostname, subdomain, ip, node string
 	var podLabels labels.Instance
+	var capturedByZtunnel bool
 	if pod != nil {
 		locality = c.getPodLocality(pod)
-		sa = kube.SecureNamingSAN(pod, c.meshWatcher.TrustDomain())
+		sa = kube.SecureNamingSAN(pod, ptr.OrEmpty(c.meshConfig.Get()).TrustDomain)
 		podLabels = pod.Labels
 		namespace = pod.Namespace
 		subdomain = pod.Spec.Subdomain
@@ -64,6 +71,7 @@ func (c *Controller) NewEndpointBuilder(pod *v1.Pod) *EndpointBuilder {
 		}
 		ip = pod.Status.PodIP
 		node = pod.Spec.NodeName
+		capturedByZtunnel = pod.Annotations[annotation.AmbientRedirection.Name] == constants.AmbientRedirectionEnabled
 	}
 	dm, _ := kubeUtil.GetWorkloadMetaFromPod(pod)
 	out := &EndpointBuilder{
@@ -73,13 +81,14 @@ func (c *Controller) NewEndpointBuilder(pod *v1.Pod) *EndpointBuilder {
 			Label:     locality,
 			ClusterID: c.Cluster(),
 		},
-		tlsMode:      kube.PodTLSMode(pod),
-		workloadName: dm.Name,
-		namespace:    namespace,
-		hostname:     hostname,
-		subDomain:    subdomain,
-		labels:       podLabels,
-		nodeName:     node,
+		tlsMode:           kube.PodTLSMode(pod),
+		workloadName:      dm.Name,
+		namespace:         namespace,
+		hostname:          hostname,
+		subDomain:         subdomain,
+		labels:            podLabels,
+		nodeName:          node,
+		CapturedByZtunnel: capturedByZtunnel,
 	}
 	networkID := out.endpointNetwork(ip)
 	out.labels = labelutil.AugmentLabels(podLabels, c.Cluster(), locality, node, networkID)
@@ -122,6 +131,7 @@ func (b *EndpointBuilder) buildIstioEndpoint(
 		HealthStatus:           healthStatus,
 		SendUnhealthyEndpoints: sendUnhealthy,
 		NodeName:               b.nodeName,
+		CapturedByZtunnel:      b.CapturedByZtunnel,
 	}
 }
 

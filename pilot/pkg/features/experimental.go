@@ -29,6 +29,13 @@ var (
 	FilterGatewayClusterConfig = env.Register("PILOT_FILTER_GATEWAY_CLUSTER_CONFIG", false,
 		"If enabled, Pilot will send only clusters that referenced in gateway virtual services attached to gateway").Get()
 
+	// EnableDeltaRDS controls whether RDS computes a true delta (only route configurations
+	// affected by the current push's ConfigsUpdated) instead of rebuilding every currently
+	// watched route configuration on every relevant push.
+	EnableDeltaRDS = env.Register("PILOT_ENABLE_DELTA_RDS", false,
+		"If enabled, RDS will use delta xDS to push only the route configurations affected by a config change, "+
+			"instead of rebuilding every route configuration currently watched by the proxy.").Get()
+
 	EnableAgentgateway = env.Register("PILOT_ENABLE_AGENTGATEWAY",
 		false,
 		"If enabled, the istio-agentgateway GatewayClass will be enabled.").Get()
@@ -219,6 +226,9 @@ var (
 	EnableGatewayAPIInferenceExtension = env.Register("ENABLE_GATEWAY_API_INFERENCE_EXTENSION", false,
 		"If true, support gateway inference extension routing apis").Get()
 
+	EnableGatewayAPIHTTPRouteAuth = env.Register("ENABLE_GATEWAY_API_HTTPROUTE_AUTH", false,
+		"If true, support targeting Gateway API HTTPRoute resources with AuthorizationPolicy").Get()
+
 	EnableWildcardHostServiceEntriesForTLS = env.Register("ENABLE_WILDCARD_HOST_SERVICE_ENTRIES_FOR_TLS", false,
 		"If enabled, ServiceEntries with wildcard hosts and dynamic dns resolution will be allowed for TLS traffic. "+
 			"This is a security risk, susceptible to SNI spoofing, and should be used with caution. "+
@@ -238,5 +248,11 @@ var (
 		"If set, and combined with 'PILOT_IGNORE_RESOURCES' the resources set on this list will not be ignored."+
 			"This value should be a comma-separated list of resources names."+
 			"Items on this list can be prefixed with a '*.' meaning a whole group should be included regardless of the ignore list.",
+	).Get()
+
+	EnableGatewayAPITLSHostnameValidation = env.Register(
+		"ENABLE_GATEWAY_API_TLS_HOSTNAME_VALIDATION",
+		true,
+		"If enabled, verify the backend certificate against validation.hostname for BackendTLSPolicy and XBackend when no subjectAltNames are specified.",
 	).Get()
 )

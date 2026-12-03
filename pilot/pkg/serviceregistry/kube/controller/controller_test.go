@@ -28,6 +28,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	discovery "k8s.io/api/discovery/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -52,6 +53,7 @@ import (
 	"istio.io/istio/pkg/config/visibility"
 	kubelib "istio.io/istio/pkg/kube"
 	"istio.io/istio/pkg/kube/kclient/clienttest"
+	"istio.io/istio/pkg/kube/krt"
 	pm "istio.io/istio/pkg/model"
 	"istio.io/istio/pkg/network"
 	"istio.io/istio/pkg/slices"
@@ -298,7 +300,7 @@ func TestController_GetPodLocality(t *testing.T) {
 			for pod, wantAZ := range tc.wantAZ {
 				az := controller.getPodLocality(pod)
 				if wantAZ != "" {
-					if !reflect.DeepEqual(az, wantAZ) {
+					if !apiequality.Semantic.DeepEqual(az, wantAZ) {
 						t.Fatalf("Wanted az: %s, got: %s", wantAZ, az)
 					}
 				} else {
@@ -309,6 +311,138 @@ func TestController_GetPodLocality(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNodeLocalityChangeRefreshesEndpoints(t *testing.T) {
+	controller, fx := NewFakeControllerWithOptions(t, FakeControllerOptions{})
+
+	nodeLabels := func(region, zone string) map[string]string {
+		return map[string]string{NodeRegionLabelGA: region, NodeZoneLabelGA: zone}
+	}
+	addNodes(t, controller,
+		generateNode("node1", nodeLabels("region1", "zone1")),
+		generateNode("node2", nodeLabels("region2", "zone2")),
+		generateNode("node3", nodeLabels("region4", "zone4")),
+	)
+	pod1 := generatePod([]string{"128.0.0.1"}, "pod1", "nsa", "", "node1", map[string]string{"app": "prod-app"}, nil)
+	pod2 := generatePod([]string{"128.0.0.2"}, "pod2", "nsa", "", "node2", map[string]string{"app": "prod-app"}, nil)
+	// pod3 pins its locality with the istio-locality label, so node3's labels do not affect it.
+	pod3 := generatePod([]string{"128.0.0.3"}, "pod3", "nsa", "", "node3",
+		map[string]string{"app": "prod-app", "istio-locality": "pinned.zone"}, nil)
+	addPods(t, controller, fx, pod1, pod2, pod3)
+
+	createServiceWait(controller, "svc1", "nsa", []string{"10.0.0.1"}, nil, nil,
+		[]int32{8080}, map[string]string{"app": "prod-app"}, t)
+	refs := []*corev1.ObjectReference{
+		{Kind: "Pod", Namespace: "nsa", Name: "pod1"},
+		{Kind: "Pod", Namespace: "nsa", Name: "pod2"},
+		{Kind: "Pod", Namespace: "nsa", Name: "pod3"},
+	}
+	createEndpoints(t, controller, "svc1", "nsa", []string{"tcp-port"}, []string{"128.0.0.1", "128.0.0.2", "128.0.0.3"}, refs, nil)
+	fx.WaitOrFail(t, "eds")
+
+	host := string(kube.ServiceHostname("svc1", "nsa", controller.opts.DomainSuffix))
+	localities := func(eps []*model.IstioEndpoint) map[string]string {
+		res := map[string]string{}
+		for _, ep := range eps {
+			res[ep.FirstAddressOrNil()] = ep.Locality.Label
+		}
+		return res
+	}
+
+	workloadLocalities := make(chan string, 10)
+	controller.AppendWorkloadHandler(func(wi *model.WorkloadInstance, ev model.Event) {
+		workloadLocalities <- wi.Endpoint.FirstAddressOrNil() + "=" + wi.Endpoint.Locality.Label
+	})
+	noUpdates := func() {
+		t.Helper()
+		fx.AssertNoMatch(t, 100*time.Millisecond,
+			xdsfake.EventMatcher{Type: "eds cache", IDPrefix: host},
+			xdsfake.EventMatcher{Type: "proxy", IDPrefix: "128.0.0."})
+		select {
+		case wl := <-workloadLocalities:
+			t.Fatalf("unexpected workload instance update %v", wl)
+		default:
+		}
+	}
+
+	// Changing unrelated node labels must not rebuild endpoints or push proxies.
+	unrelated := nodeLabels("region1", "zone1")
+	unrelated["foo"] = "bar"
+	clienttest.Wrap(t, controller.nodes).Update(generateNode("node1", unrelated))
+	noUpdates()
+
+	// Relabeling a node whose only pod has an explicit istio-locality label must not rebuild endpoints or push proxies.
+	clienttest.Wrap(t, controller.nodes).Update(generateNode("node3", nodeLabels("region5", "zone5")))
+	noUpdates()
+
+	// Relabel node1's topology; endpoints on node1 must pick up the new locality, others are untouched.
+	clienttest.Wrap(t, controller.nodes).Update(generateNode("node1", nodeLabels("region3", "zone3")))
+	ev := fx.WaitOrFail(t, "eds cache")
+	assert.Equal(t, ev.ID, host)
+	assert.Equal(t, localities(ev.Endpoints), map[string]string{
+		"128.0.0.1": "region3/zone3/",
+		"128.0.0.2": "region2/zone2/",
+		"128.0.0.3": "pinned/zone",
+	})
+	// The proxy on node1 is pushed so it recomputes its own locality, and its workload instance is refreshed.
+	fx.MatchOrFail(t, xdsfake.Event{Type: "xds", ID: host}, xdsfake.Event{Type: "proxy", ID: "128.0.0.1"})
+	assert.Equal(t, <-workloadLocalities, "128.0.0.1=region3/zone3/")
+	assert.Equal(t, controller.GetProxyWorkloadLabels(&model.Proxy{
+		ID:          "pod1.nsa",
+		IPAddresses: []string{"128.0.0.1"},
+		Metadata:    &model.NodeMetadata{Namespace: "nsa", ClusterID: controller.Cluster()},
+	})[NodeZoneLabelGA], "zone3")
+	noUpdates()
+}
+
+func TestNodeLocalityChangeRefreshesSelectorlessServiceEndpoints(t *testing.T) {
+	controller, fx := NewFakeControllerWithOptions(t, FakeControllerOptions{})
+
+	addNodes(t, controller, generateNode("node1", map[string]string{NodeRegionLabelGA: "region1", NodeZoneLabelGA: "zone1"}))
+	pod := generatePod([]string{"128.0.0.1"}, "pod1", "nsa", "", "node1", map[string]string{"app": "prod-app"}, nil)
+	addPods(t, controller, fx, pod)
+
+	// A service without a selector, backed by a manually managed slice that references the pod by IP only.
+	createServiceWait(controller, "svc1", "nsa", []string{"10.0.0.1"}, nil, nil, []int32{8080}, nil, t)
+	createEndpoints(t, controller, "svc1", "nsa", []string{"tcp-port"}, []string{"128.0.0.1"}, nil, nil)
+	fx.WaitOrFail(t, "eds")
+	fx.Clear()
+
+	host := string(kube.ServiceHostname("svc1", "nsa", controller.opts.DomainSuffix))
+	clienttest.Wrap(t, controller.nodes).Update(generateNode("node1", map[string]string{NodeRegionLabelGA: "region2", NodeZoneLabelGA: "zone2"}))
+	ev := fx.WaitOrFail(t, "eds cache")
+	assert.Equal(t, ev.ID, host)
+	assert.Equal(t, len(ev.Endpoints), 1)
+	assert.Equal(t, ev.Endpoints[0].Locality.Label, "region2/zone2/")
+	fx.MatchOrFail(t, xdsfake.Event{Type: "xds", ID: host}, xdsfake.Event{Type: "proxy", ID: "128.0.0.1"})
+}
+
+func TestNodeReAddRefreshesEndpoints(t *testing.T) {
+	controller, fx := NewFakeControllerWithOptions(t, FakeControllerOptions{})
+
+	addNodes(t, controller, generateNode("node1", map[string]string{NodeRegionLabelGA: "region1", NodeZoneLabelGA: "zone1"}))
+	pod := generatePod([]string{"128.0.0.1"}, "pod1", "nsa", "", "node1", map[string]string{"app": "prod-app"}, nil)
+	addPods(t, controller, fx, pod)
+
+	createServiceWait(controller, "svc1", "nsa", []string{"10.0.0.1"}, nil, nil,
+		[]int32{8080}, map[string]string{"app": "prod-app"}, t)
+	refs := []*corev1.ObjectReference{{Kind: "Pod", Namespace: "nsa", Name: "pod1"}}
+	createEndpoints(t, controller, "svc1", "nsa", []string{"tcp-port"}, []string{"128.0.0.1"}, refs, nil)
+	fx.WaitOrFail(t, "eds")
+
+	host := string(kube.ServiceHostname("svc1", "nsa", controller.opts.DomainSuffix))
+	// Deleting the node keeps the existing endpoints, the pod survives.
+	clienttest.Wrap(t, controller.nodes).Delete("node1", "")
+	fx.AssertNoMatch(t, 100*time.Millisecond, xdsfake.EventMatcher{Type: "eds cache", IDPrefix: host})
+
+	// Re-adding the node with different topology labels must refresh the surviving pod's locality.
+	clienttest.Wrap(t, controller.nodes).Create(generateNode("node1", map[string]string{NodeRegionLabelGA: "region2", NodeZoneLabelGA: "zone2"}))
+	ev := fx.WaitOrFail(t, "eds cache")
+	assert.Equal(t, ev.ID, host)
+	assert.Equal(t, len(ev.Endpoints), 1)
+	assert.Equal(t, ev.Endpoints[0].Locality.Label, "region2/zone2/")
+	fx.MatchOrFail(t, xdsfake.Event{Type: "xds", ID: host}, xdsfake.Event{Type: "proxy", ID: "128.0.0.1"})
 }
 
 func TestProxyK8sHostnameLabel(t *testing.T) {
@@ -614,9 +748,10 @@ func TestGetProxyServiceTargetsWithMultiIPsAndTargetPorts(t *testing.T) {
 			wantPorts: []model.ServiceInstancePort{
 				{
 					ServicePort: &model.Port{
-						Name:     "tcp-port",
-						Port:     8080,
-						Protocol: "TCP",
+						Name:       "tcp-port",
+						Port:       8080,
+						Protocol:   "TCP",
+						TargetPort: intstr.FromInt32(8080),
 					},
 					TargetPort: 8080,
 				},
@@ -637,9 +772,10 @@ func TestGetProxyServiceTargetsWithMultiIPsAndTargetPorts(t *testing.T) {
 			wantPorts: []model.ServiceInstancePort{
 				{
 					ServicePort: &model.Port{
-						Name:     "tcp-port",
-						Port:     8080,
-						Protocol: "TCP",
+						Name:       "tcp-port",
+						Port:       8080,
+						Protocol:   "TCP",
+						TargetPort: intstr.FromInt32(8080),
 					},
 					TargetPort: 8080,
 				},
@@ -666,25 +802,28 @@ func TestGetProxyServiceTargetsWithMultiIPsAndTargetPorts(t *testing.T) {
 			wantPorts: []model.ServiceInstancePort{
 				{
 					ServicePort: &model.Port{
-						Name:     "tcp-port-1",
-						Port:     8080,
-						Protocol: "TCP",
+						Name:       "tcp-port-1",
+						Port:       8080,
+						Protocol:   "TCP",
+						TargetPort: intstr.FromInt32(8080),
 					},
 					TargetPort: 8080,
 				},
 				{
 					ServicePort: &model.Port{
-						Name:     "tcp-port-2",
-						Port:     9090,
-						Protocol: "TCP",
+						Name:       "tcp-port-2",
+						Port:       9090,
+						Protocol:   "TCP",
+						TargetPort: intstr.FromInt32(9090),
 					},
 					TargetPort: 9090,
 				},
 				{
 					ServicePort: &model.Port{
-						Name:     "tcp-port-1",
-						Port:     7442,
-						Protocol: "TCP",
+						Name:       "tcp-port-1",
+						Port:       7442,
+						Protocol:   "TCP",
+						TargetPort: intstr.FromInt32(7442),
 					},
 					TargetPort: 7442,
 				},
@@ -711,17 +850,19 @@ func TestGetProxyServiceTargetsWithMultiIPsAndTargetPorts(t *testing.T) {
 			wantPorts: []model.ServiceInstancePort{
 				{
 					ServicePort: &model.Port{
-						Name:     "tcp-port",
-						Port:     8080,
-						Protocol: "TCP",
+						Name:       "tcp-port",
+						Port:       8080,
+						Protocol:   "TCP",
+						TargetPort: intstr.FromInt32(8080),
 					},
 					TargetPort: 8080,
 				},
 				{
 					ServicePort: &model.Port{
-						Name:     "http-port",
-						Port:     9090,
-						Protocol: "HTTP",
+						Name:       "http-port",
+						Port:       9090,
+						Protocol:   "HTTP",
+						TargetPort: intstr.FromInt32(8080),
 					},
 					TargetPort: 8080,
 				},
@@ -754,17 +895,19 @@ func TestGetProxyServiceTargetsWithMultiIPsAndTargetPorts(t *testing.T) {
 			wantPorts: []model.ServiceInstancePort{
 				{
 					ServicePort: &model.Port{
-						Name:     "http-7442",
-						Port:     7442,
-						Protocol: "HTTP",
+						Name:       "http-7442",
+						Port:       7442,
+						Protocol:   "HTTP",
+						TargetPort: intstr.FromInt32(7442),
 					},
 					TargetPort: 7442,
 				},
 				{
 					ServicePort: &model.Port{
-						Name:     "tcp-8443",
-						Port:     8443,
-						Protocol: "TCP",
+						Name:       "tcp-8443",
+						Port:       8443,
+						Protocol:   "TCP",
+						TargetPort: intstr.FromInt32(7442),
 					},
 					TargetPort: 7442,
 				},
@@ -791,17 +934,19 @@ func TestGetProxyServiceTargetsWithMultiIPsAndTargetPorts(t *testing.T) {
 			wantPorts: []model.ServiceInstancePort{
 				{
 					ServicePort: &model.Port{
-						Name:     "tcp-port",
-						Port:     8080,
-						Protocol: "TCP",
+						Name:       "tcp-port",
+						Port:       8080,
+						Protocol:   "TCP",
+						TargetPort: intstr.FromInt32(8080),
 					},
 					TargetPort: 8080,
 				},
 				{
 					ServicePort: &model.Port{
-						Name:     "http-port",
-						Port:     9090,
-						Protocol: "HTTP",
+						Name:       "http-port",
+						Port:       9090,
+						Protocol:   "HTTP",
+						TargetPort: intstr.FromInt32(9090),
 					},
 					TargetPort: 9090,
 				},
@@ -1959,7 +2104,7 @@ func servicesEqual(svcList, expectedSvcList []*model.Service) bool {
 		if exp.DefaultAddress != svcList[i].DefaultAddress {
 			return false
 		}
-		if !reflect.DeepEqual(exp.Ports, svcList[i].Ports) {
+		if !apiequality.Semantic.DeepEqual(exp.Ports, svcList[i].Ports) {
 			return false
 		}
 	}
@@ -2153,10 +2298,10 @@ func TestEndpointUpdateBeforePodUpdate(t *testing.T) {
 		for _, e := range ev.Endpoints {
 			gotSA = append(gotSA, e.ServiceAccount)
 		}
-		if !reflect.DeepEqual(gotIps, ips) {
+		if !apiequality.Semantic.DeepEqual(gotIps, ips) {
 			t.Fatalf("expected ips %v, got %v", ips, gotIps)
 		}
-		if !reflect.DeepEqual(gotSA, expectedSa) {
+		if !apiequality.Semantic.DeepEqual(gotSA, expectedSa) {
 			t.Fatalf("expected SAs %v, got %v", expectedSa, gotSA)
 		}
 	}
@@ -2279,7 +2424,7 @@ func TestWorkloadInstanceHandlerMultipleEndpoints(t *testing.T) {
 	for _, ep := range ev.Endpoints {
 		gotEndpointIPs = append(gotEndpointIPs, ep.Addresses...)
 	}
-	if !reflect.DeepEqual(gotEndpointIPs, expectedEndpointIPs) {
+	if !apiequality.Semantic.DeepEqual(gotEndpointIPs, expectedEndpointIPs) {
 		t.Fatalf("eds update after adding workload entry did not match expected list. got %v, want %v",
 			gotEndpointIPs, expectedEndpointIPs)
 	}
@@ -2294,7 +2439,7 @@ func TestWorkloadInstanceHandlerMultipleEndpoints(t *testing.T) {
 	for _, instance := range endpoints {
 		gotEndpointIPs = append(gotEndpointIPs, instance.Addresses...)
 	}
-	if !reflect.DeepEqual(gotEndpointIPs, expectedEndpointIPs) {
+	if !apiequality.Semantic.DeepEqual(gotEndpointIPs, expectedEndpointIPs) {
 		t.Fatalf("InstancesByPort after adding workload entry did not match expected list. got %v, want %v",
 			gotEndpointIPs, expectedEndpointIPs)
 	}
@@ -2307,7 +2452,7 @@ func TestWorkloadInstanceHandlerMultipleEndpoints(t *testing.T) {
 		gotEndpointIPs = append(gotEndpointIPs, ep.Addresses...)
 	}
 	expectedEndpointIPs = []string{"172.0.1.1", "172.0.1.2", "2.2.2.2", "2001:1::2"}
-	if !reflect.DeepEqual(gotEndpointIPs, expectedEndpointIPs) {
+	if !apiequality.Semantic.DeepEqual(gotEndpointIPs, expectedEndpointIPs) {
 		t.Fatalf("eds update after adding pod did not match expected list. got %v, want %v",
 			gotEndpointIPs, expectedEndpointIPs)
 	}
@@ -2763,7 +2908,7 @@ func TestStripPodUnusedFields(t *testing.T) {
 	// The final pod status conditions will be determined by the function addPods.
 	// So we assign these status conditions to expect pod.
 	expectPod.Status.Conditions = output.Status.Conditions
-	if !reflect.DeepEqual(expectPod, output) {
+	if !apiequality.Semantic.DeepEqual(expectPod, output) {
 		t.Fatalf("Wanted: %v\n. Got: %v", expectPod, output)
 	}
 }
@@ -2785,8 +2930,6 @@ func TestServiceUpdateNeedsPush(t *testing.T) {
 
 	type testcase struct {
 		name     string
-		prev     *corev1.Service
-		curr     *corev1.Service
 		prevConv *model.Service
 		currConv *model.Service
 		expect   bool
@@ -2843,6 +2986,10 @@ func TestServiceUpdateNeedsPush(t *testing.T) {
 			Ports: []corev1.ServicePort{{Port: 80, TargetPort: intstr.FromInt32(8081)}},
 		},
 	}
+	namedSvc := svc.DeepCopy()
+	namedSvc.Spec.Ports[0].TargetPort = intstr.FromString("http")
+	updatedNamedSvc := namedSvc.DeepCopy()
+	updatedNamedSvc.Spec.Ports[0].TargetPort = intstr.FromString("http-v2")
 	nodePortSvc := corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "istio-ingressgateway",
@@ -2859,40 +3006,50 @@ func TestServiceUpdateNeedsPush(t *testing.T) {
 
 	tests = append(tests,
 		testcase{
+			name:     "named target ports changed",
+			prevConv: kube.ConvertService(*namedSvc, nil, constants.DefaultClusterLocalDomain, "", ""),
+			currConv: kube.ConvertService(*updatedNamedSvc, nil, constants.DefaultClusterLocalDomain, "", ""),
+			expect:   true,
+		},
+		testcase{
+			name:     "named target ports unchanged",
+			prevConv: kube.ConvertService(*namedSvc, nil, constants.DefaultClusterLocalDomain, "", ""),
+			currConv: kube.ConvertService(*namedSvc, nil, constants.DefaultClusterLocalDomain, "", ""),
+			expect:   false,
+		},
+		testcase{
+			name:     "numeric target port changed to named",
+			prevConv: kube.ConvertService(svc, nil, constants.DefaultClusterLocalDomain, "", ""),
+			currConv: kube.ConvertService(*namedSvc, nil, constants.DefaultClusterLocalDomain, "", ""),
+			expect:   true,
+		},
+		testcase{
 			name:     "target ports changed",
-			prev:     &svc,
-			curr:     &updatedSvc,
 			prevConv: kube.ConvertService(svc, nil, constants.DefaultClusterLocalDomain, "", ""),
 			currConv: kube.ConvertService(updatedSvc, nil, constants.DefaultClusterLocalDomain, "", ""),
 			expect:   true,
 		},
 		testcase{
 			name:     "target ports unchanged",
-			prev:     &svc,
-			curr:     &svc,
 			prevConv: kube.ConvertService(svc, nil, constants.DefaultClusterLocalDomain, "", ""),
 			currConv: kube.ConvertService(svc, nil, constants.DefaultClusterLocalDomain, "", ""),
 			expect:   false,
 		},
 		testcase{
 			name:     "node ports changed",
-			prev:     &nodePortSvc,
-			curr:     &updatedNodePortSvc,
 			prevConv: kube.ConvertService(nodePortSvc, nil, constants.DefaultClusterLocalDomain, "cluster-1", ""),
 			currConv: kube.ConvertService(updatedNodePortSvc, nil, constants.DefaultClusterLocalDomain, "cluster-1", ""),
 			expect:   true,
 		},
 		testcase{
 			name:     "node ports unchanged",
-			prev:     &nodePortSvc,
-			curr:     &nodePortSvc,
 			prevConv: kube.ConvertService(nodePortSvc, nil, constants.DefaultClusterLocalDomain, "cluster-1", ""),
 			currConv: kube.ConvertService(nodePortSvc, nil, constants.DefaultClusterLocalDomain, "cluster-1", ""),
 			expect:   false,
 		})
 
 	for _, test := range tests {
-		actual := serviceUpdateNeedsPush(test.prev, test.curr, test.prevConv, test.currConv)
+		actual := serviceUpdateNeedsPush(test.prevConv, test.currConv)
 		if actual != test.expect {
 			t.Fatalf("%s: expected %v, got %v", test.name, test.expect, actual)
 		}
@@ -2942,4 +3099,26 @@ func TestNamespaceTrafficDistributionInheritance(t *testing.T) {
 	if svc.Attributes.TrafficDistribution != model.TrafficDistributionPreferSameZone {
 		t.Fatalf("expected TrafficDistributionPreferSameZone, got %v", svc.Attributes.TrafficDistribution)
 	}
+}
+
+func TestMeshConfigPushOnlyOnUpdate(t *testing.T) {
+	client := kubelib.NewFakeClient()
+	stop := make(chan struct{})
+	meshConfig := krt.NewStatic[meshwatcher.RestrictedMeshConfig](nil, true, krt.WithStop(stop))
+	updater := xdsfake.NewFakeXDS()
+	c := NewController(client, Options{MeshConfig: meshConfig, XDSUpdater: updater})
+	t.Cleanup(func() {
+		close(stop)
+		assert.NoError(t, c.Cleanup(false))
+		client.Shutdown()
+	})
+	client.RunAndWait(stop)
+	go c.Run(stop)
+	// Compute the initial value only after the controller has registered its handler.
+	meshConfig.Set(&meshwatcher.RestrictedMeshConfig{TrustDomain: "local"})
+	assert.EventuallyEqual(t, c.HasSynced, true)
+	updater.AssertEmpty(t, 100*time.Millisecond)
+	// Remote configuration becoming available still triggers the required push.
+	meshConfig.Set(&meshwatcher.RestrictedMeshConfig{TrustDomain: "remote"})
+	updater.MatchOrFail(t, xdsfake.Event{Type: "xds forced"})
 }

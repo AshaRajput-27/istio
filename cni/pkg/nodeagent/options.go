@@ -16,10 +16,12 @@ package nodeagent
 
 import (
 	"net/netip"
+	"strings"
 
 	"istio.io/istio/cni/pkg/util"
 	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/env"
+	"istio.io/istio/pkg/util/sets"
 )
 
 var (
@@ -33,7 +35,35 @@ var (
 	UseScopedIptablesLegacyLocking = env.RegisterBoolVar("AMBIENT_USE_SCOPED_XTABLES_LOCKING", true, "").Get()
 	EnableAWSBranchENIProbe        = env.RegisterBoolVar("AMBIENT_ENABLE_AWS_BRANCH_ENI_PROBE", true,
 		"If true, detect AWS VPC CNI branch ENI pods and add ip rules to route probe traffic via veth").Get()
+	EnableHostProbeLocalRoute = env.RegisterBoolVar("AMBIENT_ENABLE_HOST_PROBE_LOCAL_ROUTE", false,
+		"If true, install local host probe SNAT routes for CNIs that return local destinations to host netfilter").Get()
+	ReconcileEnrollmentInterval = env.RegisterDurationVar("AMBIENT_RECONCILE_ENROLLMENT_INTERVAL", 0,
+		"If greater than 0, periodically check that pods enrolled in ambient mesh still run in the network namespace "+
+			"this agent enrolled, and re-enroll the ones that do not. Disabled by default").Get()
+
+	// KataRuntimeClassNames is the set of RuntimeClass names for which the CNI
+	// should install the "kata mode" iptables rules (pod IP forwarded into a
+	// guest VM over a tap interface, not locally bound in the pod netns).
+	// Comma-separated list; empty (the default) disables kata-mode detection
+	// entirely, preserving pre-existing behavior for all pods.
+	KataRuntimeClassNames = parseKataRuntimeClassNames(env.RegisterStringVar(
+		"EXPERIMENTAL_KATA_RUNTIMECLASS_NAMES", "",
+		"Comma-separated list of RuntimeClass names that should be treated as "+
+			"kata-containers pods. These pods MUST be running with `l3forwarding` as their internetworking model.").Get())
 )
+
+func parseKataRuntimeClassNames(v string) sets.String {
+	out := sets.New[string]()
+	if v == "" {
+		return out
+	}
+	for _, name := range strings.Split(v, ",") {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			out.Insert(trimmed)
+		}
+	}
+	return out
+}
 
 const (
 	// to reliably identify kubelet healthprobes from inside the pod (versus standard kube-proxy traffic,
@@ -42,12 +72,13 @@ const (
 	//
 	// It doesn't matter what this IP is, so long as it's not routable and doesn't collide with anything else.
 	//
-	// IPv6 link local ranges are designed to be collision-resistant by default, and so probably never need to be overridden
+	// IPv6 probes use a unique-local address as their SNAT marker.
 	DefaultHostProbeSNATIP   = "169.254.7.127"
 	DefaultHostProbeSNATIPV6 = "fd16:9254:7127:1337:ffff:ffff:ffff:ffff"
 )
 
 type AmbientArgs struct {
+	CNIAgentRunDir             string
 	SystemNamespace            string
 	Revision                   string
 	KubeConfig                 string

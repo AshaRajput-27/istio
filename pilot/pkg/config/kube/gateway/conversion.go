@@ -57,6 +57,7 @@ import (
 	"istio.io/istio/pkg/config/schema/kind"
 	schematypes "istio.io/istio/pkg/config/schema/kubetypes"
 	"istio.io/istio/pkg/config/security"
+	"istio.io/istio/pkg/config/validation"
 	"istio.io/istio/pkg/kube/controllers"
 	"istio.io/istio/pkg/kube/krt"
 	"istio.io/istio/pkg/proto"
@@ -103,7 +104,7 @@ func sortedConfigByCreationTime(configs []config.Config) []config.Config {
 
 func convertHTTPRoute(ctx RouteContext, r k8s.HTTPRouteRule,
 	obj *k8s.HTTPRoute, pos int, enforceRefGrant bool,
-) (*istio.HTTPRoute, *inferencePoolConfig, *ConfigError) {
+) (*istio.HTTPRoute, inferencePoolConfigs, *ConfigError) {
 	vs := &istio.HTTPRoute{}
 	if r.Name != nil {
 		vs.Name = string(*r.Name)
@@ -463,32 +464,36 @@ func routeMeta(obj controllers.Object) map[string]string {
 // see https://gateway-api.sigs.k8s.io/v1alpha2/references/spec/#gateway.networking.k8s.io/v1alpha2.HTTPRouteRule
 func sortHTTPRoutes(routes []*istio.HTTPRoute) {
 	sort.SliceStable(routes, func(i, j int) bool {
-		if len(routes[i].Match) == 0 {
-			return false
-		} else if len(routes[j].Match) == 0 {
-			return true
-		}
-		// Only look at match[0], we always generate only one match
-		m1, m2 := routes[i].Match[0], routes[j].Match[0]
-		r1, r2 := getURIRank(m1), getURIRank(m2)
-		len1, len2 := getURILength(m1), getURILength(m2)
-		switch {
-		// 1: Exact/Prefix/Regex
-		case r1 != r2:
-			return r1 > r2
-		case len1 != len2:
-			return len1 > len2
-			// 2: method math
-		case (m1.Method == nil) != (m2.Method == nil):
-			return m1.Method != nil
-			// 3: number of header matches
-		case len(m1.Headers) != len(m2.Headers):
-			return len(m1.Headers) > len(m2.Headers)
-			// 4: number of query matches
-		default:
-			return len(m1.QueryParams) > len(m2.QueryParams)
-		}
+		return httpRouteLess(routes[i], routes[j])
 	})
+}
+
+func httpRouteLess(i, j *istio.HTTPRoute) bool {
+	if len(i.Match) == 0 {
+		return false
+	} else if len(j.Match) == 0 {
+		return true
+	}
+	// Only look at match[0], we always generate only one match
+	m1, m2 := i.Match[0], j.Match[0]
+	r1, r2 := getURIRank(m1), getURIRank(m2)
+	len1, len2 := getURILength(m1), getURILength(m2)
+	switch {
+	// 1: Exact/Prefix/Regex
+	case r1 != r2:
+		return r1 > r2
+	case len1 != len2:
+		return len1 > len2
+		// 2: method match
+	case (m1.Method == nil) != (m2.Method == nil):
+		return m1.Method != nil
+		// 3: number of header matches
+	case len(m1.Headers) != len(m2.Headers):
+		return len(m1.Headers) > len(m2.Headers)
+		// 4: number of query matches
+	default:
+		return len(m1.QueryParams) > len(m2.QueryParams)
+	}
 }
 
 func parentMeta(obj controllers.Object, sectionName *k8s.SectionName) map[string]string {
@@ -623,6 +628,36 @@ func waypointManagedByAnotherController(ctx RouteContext, parentRef parentRefere
 		class.Spec.ControllerName != k8s.GatewayController(features.ManagedGatewayController)
 }
 
+// portSelectorString renders the port selectors of a parentRef for a status message, leaving out the ones
+// the reference did not set.
+func portSelectorString(sectionName k8s.SectionName, port k8s.PortNumber) string {
+	parts := make([]string, 0, 2)
+	if sectionName != "" {
+		parts = append(parts, fmt.Sprintf("sectionName %q", sectionName))
+	}
+	if port != 0 {
+		parts = append(parts, fmt.Sprintf("port %v", port))
+	}
+	return strings.Join(parts, " and ")
+}
+
+// servicePortSelected reports whether a route's parentRef port selectors pick out one of a Service's ports.
+// For a Service parent, sectionName is the port name and port the port number, and a reference that selects
+// no port at all must be reported detached rather than silently applied to every port. An unset selector
+// matches any port.
+func servicePortSelected(svc *corev1.Service, sectionName k8s.SectionName, port k8s.PortNumber) bool {
+	if sectionName == "" && port == 0 {
+		return true
+	}
+	for _, sp := range svc.Spec.Ports {
+		if (sectionName == "" || string(sectionName) == sp.Name) &&
+			(port == 0 || port == sp.Port) {
+			return true
+		}
+	}
+	return false
+}
+
 func referenceAllowed(
 	ctx RouteContext,
 	parent *parentInfo,
@@ -633,19 +668,28 @@ func referenceAllowed(
 ) (*ParentError, *WaypointError) {
 	switch parentRef.Kind {
 	case gvk.Service:
-
 		key := parentRef.Namespace + "/" + parentRef.Name
 		svc := ptr.Flatten(krt.FetchOne(ctx.Krt, ctx.Services, krt.FilterKey(key)))
 
 		// check that the referenced svc exists
 		if svc == nil {
+			parentErr := &ParentError{
+				Reason:  ParentErrorNotAccepted,
+				Message: fmt.Sprintf("parent service: %q not found", parentRef.Name),
+			}
+			waypointErr := &WaypointError{
+				Reason:  WaypointErrorReasonNoMatchingParent,
+				Message: WaypointErrorMsgNoMatchingParent,
+			}
+			return parentErr, waypointErr
+		}
+
+		// First, as for a Gateway parent, make sure the parentRef actually selects a port.
+		if !servicePortSelected(svc, parentRef.SectionName, parentRef.Port) {
 			return &ParentError{
-					Reason:  ParentErrorNotAccepted,
-					Message: fmt.Sprintf("parent service: %q not found", parentRef.Name),
-				}, &WaypointError{
-					Reason:  WaypointErrorReasonNoMatchingParent,
-					Message: WaypointErrorMsgNoMatchingParent,
-				}
+				Reason:  ParentErrorNotAccepted,
+				Message: fmt.Sprintf("parent service: %q has no port matching %s", parentRef.Name, portSelectorString(parentRef.SectionName, parentRef.Port)),
+			}, nil
 		}
 
 		// check that the reference has the use-waypoint label
@@ -666,13 +710,15 @@ func referenceAllowed(
 		key := parentRef.Namespace + "/" + parentRef.Name
 		svcEntry := ptr.Flatten(krt.FetchOne(ctx.Krt, ctx.ServiceEntries, krt.FilterKey(key)))
 		if svcEntry == nil {
-			return &ParentError{
-					Reason:  ParentErrorNotAccepted,
-					Message: fmt.Sprintf("parent service entry: %q not found", parentRef.Name),
-				}, &WaypointError{
-					Reason:  WaypointErrorReasonNoMatchingParent,
-					Message: WaypointErrorMsgNoMatchingParent,
-				}
+			parentErr := &ParentError{
+				Reason:  ParentErrorNotAccepted,
+				Message: fmt.Sprintf("parent service entry: %q not found", parentRef.Name),
+			}
+			waypointErr := &WaypointError{
+				Reason:  WaypointErrorReasonNoMatchingParent,
+				Message: WaypointErrorMsgNoMatchingParent,
+			}
+			return parentErr, waypointErr
 		}
 
 		// check that the reference has the use-waypoint label
@@ -981,7 +1027,7 @@ func buildHTTPDestination(
 	forwardTo []k8s.HTTPBackendRef,
 	ns string,
 	enforceRefGrant bool,
-) ([]*istio.HTTPRouteDestination, *inferencePoolConfig, *ConfigError, *ConfigError) {
+) ([]*istio.HTTPRouteDestination, inferencePoolConfigs, *ConfigError, *ConfigError) {
 	if forwardTo == nil {
 		return nil, nil, nil, nil
 	}
@@ -1000,11 +1046,19 @@ func buildHTTPDestination(
 	}
 
 	var invalidBackendErr *ConfigError
-	var ipCfg *inferencePoolConfig
+	var ipCfg inferencePoolConfigs
 	res := []*istio.HTTPRouteDestination{}
 	for i, fwd := range action {
 		dst, ipconfig, err := buildDestination(ctx, fwd.BackendRef, ns, enforceRefGrant, gvk.HTTPRoute)
-		ipCfg = ipconfig
+		// Keyed by destination host so the xDS layer can match each weighted cluster back to the
+		// pool it came from. Collapsing these into one config per rule would hand a single pool's
+		// endpoint picker every request the rule serves.
+		if ipconfig != nil && ipconfig.enableExtProc {
+			if ipCfg == nil {
+				ipCfg = inferencePoolConfigs{}
+			}
+			ipCfg[dst.GetHost()] = ipconfig
+		}
 		if err != nil {
 			if isInvalidBackend(err) {
 				invalidBackendErr = err
@@ -1126,6 +1180,10 @@ func buildGRPCDestination(
 	return res, invalidBackendErr, nil
 }
 
+// inferencePoolConfigs collects the InferencePool backendRefs of one route rule, keyed by the
+// hostname of the Service Istio synthesizes for each pool.
+type inferencePoolConfigs map[string]*inferencePoolConfig
+
 type inferencePoolConfig struct {
 	enableExtProc             bool
 	endpointPickerDst         string
@@ -1153,6 +1211,45 @@ func buildDestination(ctx RouteContext, to k8s.BackendRef, ns string,
 	var invalidBackendErr *ConfigError
 	var hostname string
 	switch ref {
+	case gvk.XBackend:
+		if !ctx.Flags.EnableAlphaGatewayAPI {
+			return &istio.Destination{}, nil, &ConfigError{
+				Reason:  InvalidDestinationKind,
+				Message: "The Alpha Gateway API is not enabled, XBackend is invalid. To enable, set PILOT_ENABLE_ALPHA_GATEWAY_API to true in istiod.",
+			}
+		}
+		backend := ptr.Flatten(krt.FetchOne(ctx.Krt, ctx.Backends, krt.FilterKey(namespace+"/"+string(to.Name))))
+		if backend == nil {
+			// Backend does not exist
+			invalidBackendErr = &ConfigError{Reason: InvalidDestinationNotFound, Message: fmt.Sprintf("backend(%s) not found", to.Name)}
+			return &istio.Destination{}, nil, invalidBackendErr
+		}
+		if backend.Spec.Type != gatewayx.BackendTypeExternalHostname || backend.Spec.ExternalHostname == nil {
+			// Backend type limited to ExternalHostname currently.
+			invalidBackendErr = &ConfigError{
+				Reason: InvalidDestinationKind,
+				Message: fmt.Sprintf("backend(%s) type: expected %s, got %s",
+					to.Name, gatewayx.BackendTypeExternalHostname, string(backend.Spec.Type)),
+			}
+			return &istio.Destination{}, nil, invalidBackendErr
+		}
+		hostname = string(backend.Spec.ExternalHostname.Hostname)
+		if ctx.LookupHostname(hostname, namespace) == nil {
+			invalidBackendErr = &ConfigError{Reason: InvalidDestinationNotFound, Message: fmt.Sprintf("backend(%s) not found", hostname)}
+		}
+		// Unlike a Service, the port is declared on the Backend itself, so backendRef.port is
+		// optional. When it is set it must agree with the Backend's port.
+		if to.Port != nil && *to.Port != k8s.PortNumber(backend.Spec.Port.Number) {
+			invalidBackendErr = &ConfigError{
+				Reason:  InvalidDestinationNotFound,
+				Message: fmt.Sprintf("backend(%s) does not expose port %d, expected %d", to.Name, *to.Port, backend.Spec.Port.Number),
+			}
+			return &istio.Destination{}, nil, invalidBackendErr
+		}
+		return &istio.Destination{
+			Host: hostname,
+			Port: &istio.PortSelector{Number: uint32(backend.Spec.Port.Number)},
+		}, nil, invalidBackendErr
 	case gvk.Service:
 		if strings.Contains(string(to.Name), ".") {
 			return nil, nil, &ConfigError{Reason: InvalidDestination, Message: "service name invalid; the name of the Service must be used, not the hostname."}
@@ -1183,7 +1280,7 @@ func buildDestination(ctx RouteContext, to k8s.BackendRef, ns string,
 			invalidBackendErr = &ConfigError{Reason: InvalidDestinationNotFound, Message: fmt.Sprintf("backend(%s) not found", hostname)}
 		}
 	case gvk.InferencePool:
-		if !features.EnableGatewayAPIInferenceExtension {
+		if !ctx.Flags.EnableGatewayAPIInferenceExtension {
 			return &istio.Destination{}, nil, &ConfigError{
 				Reason:  InvalidDestinationKind,
 				Message: "InferencePool is not enabled. To enable, set ENABLE_GATEWAY_API_INFERENCE_EXTENSION to true in istiod",
@@ -1479,6 +1576,14 @@ func createHeadersFilter(filter *k8s.HTTPHeaderFilter) (*istio.Headers_HeaderOpe
 			return nil, &ConfigError{
 				Reason:  InvalidFilter,
 				Message: fmt.Sprintf("header %q value contains invalid characters", h.Name),
+			}
+		}
+		// Envoy parses header values as format strings (%VAR% operators, %% escapes) and rejects the whole
+		// RouteConfiguration when the syntax is invalid, so apply the same check VirtualService already does.
+		if err := validation.ValidateHTTPHeaderValue(h.Value); err != nil {
+			return nil, &ConfigError{
+				Reason:  InvalidFilter,
+				Message: fmt.Sprintf("header %q value is invalid: %v", h.Name, err),
 			}
 		}
 	}
@@ -2025,7 +2130,15 @@ func reportUnmanagedGatewayStatus(
 	}
 
 	status.Addresses = slices.Map(obj.Spec.Addresses, func(e k8s.GatewaySpecAddress) k8s.GatewayStatusAddress {
-		return k8s.GatewayStatusAddress(e)
+		var routability *k8s.GatewayAddressRoutabilityType
+		if e.Routability != "" {
+			routability = ptr.Of(e.Routability)
+		}
+		return k8s.GatewayStatusAddress{
+			Type:        e.Type,
+			Value:       e.Value,
+			Routability: routability,
+		}
 	})
 	status.Listeners = nil
 	status.Conditions = gatewaycommon.SetListenerConditions(obj.Generation, status.Conditions, gatewayConditions)
@@ -2239,7 +2352,24 @@ func validateBackendClientCertificateRef(
 		}
 	}
 
-	key := ptr.OrDefault((*string)(ref.Namespace), namespace) + "/" + string(ref.Name)
+	credNs := ptr.OrDefault((*string)(ref.Namespace), namespace)
+	// Authorize cross-namespace refs before resolving the target, so status never
+	// reveals whether the referent exists when no ReferenceGrant allows it (CWE-203).
+	if credNs != namespace {
+		cred := creds.ToKubernetesGatewayResource(credNs, string(ref.Name))
+		objectKind := schematypes.GvkFromObject(gw)
+		if !grants.SecretAllowed(ctx, objectKind, cred, namespace) {
+			return &ConfigError{
+				Reason: ConfigErrorReason(k8s.GatewayReasonRefNotPermitted),
+				Message: fmt.Sprintf(
+					"clientCertificateRef %v/%v not accessible to a Gateway in namespace %q (missing a ReferenceGrant?)",
+					credNs, ref.Name, namespace,
+				),
+			}
+		}
+	}
+
+	key := credNs + "/" + string(ref.Name)
 	scrt := ptr.Flatten(krt.FetchOne(ctx, secrets, krt.FilterKey(key)))
 	if scrt == nil {
 		return &ConfigError{
@@ -2259,21 +2389,6 @@ func validateBackendClientCertificateRef(
 		return &ConfigError{
 			Reason:  InvalidClientCertificateRef,
 			Message: fmt.Sprintf("invalid clientCertificateRef %v, the certificate is malformed: %v", secretObjectReferenceString(ref), err),
-		}
-	}
-
-	credNs := ptr.OrDefault((*string)(ref.Namespace), namespace)
-	if credNs != namespace {
-		cred := creds.ToKubernetesGatewayResource(credNs, string(ref.Name))
-		objectKind := schematypes.GvkFromObject(gw)
-		if !grants.SecretAllowed(ctx, objectKind, cred, namespace) {
-			return &ConfigError{
-				Reason: ConfigErrorReason(k8s.GatewayReasonRefNotPermitted),
-				Message: fmt.Sprintf(
-					"clientCertificateRef %v/%v not accessible to a Gateway in namespace %q (missing a ReferenceGrant?)",
-					ref.Name, credNs, namespace,
-				),
-			}
 		}
 	}
 
@@ -2347,22 +2462,27 @@ func buildTLS(
 		validCertCount := 0
 		var combinedErr *ConfigError
 		for i, certRef := range tls.CertificateRefs {
-			cred, err := buildSecretReference(ctx, certRef, gw, secrets)
-			if err != nil {
-				combinedErr = joinErrors(combinedErr, err)
-				continue
-			}
 			credNs := ptr.OrDefault((*string)(certRef.Namespace), namespace)
 			sameNamespace := credNs == namespace
 			objectKind := schematypes.GvkFromObject(gw)
-			if !sameNamespace && !grants.SecretAllowed(ctx, objectKind, creds.ToResourceName(cred), namespace) {
-				combinedErr = joinErrors(combinedErr, &ConfigError{
-					Reason: InvalidListenerRefNotPermitted,
-					Message: fmt.Sprintf(
-						"certificateRef %v/%v not accessible to a Gateway in namespace %q (missing a ReferenceGrant?)",
-						certRef.Name, credNs, namespace,
-					),
-				})
+			// Authorize cross-namespace refs before resolving the target, so status never
+			// reveals whether the referent exists when no ReferenceGrant allows it (CWE-203).
+			if !sameNamespace {
+				resourceName := creds.ToResourceName(creds.ToKubernetesGatewayResource(credNs, string(certRef.Name)))
+				if !grants.SecretAllowed(ctx, objectKind, resourceName, namespace) {
+					combinedErr = joinErrors(combinedErr, &ConfigError{
+						Reason: InvalidListenerRefNotPermitted,
+						Message: fmt.Sprintf(
+							"certificateRef %v/%v not accessible to a Gateway in namespace %q (missing a ReferenceGrant?)",
+							certRef.Name, credNs, namespace,
+						),
+					})
+					continue
+				}
+			}
+			cred, err := buildSecretReference(ctx, certRef, gw, secrets)
+			if err != nil {
+				combinedErr = joinErrors(combinedErr, err)
 				continue
 			}
 			credNames[i] = cred
@@ -2386,18 +2506,21 @@ func buildTLS(
 				}
 			}
 			caCertRef := gatewayTLS.Validation.CACertificateRefs[0]
-			cred, err := buildCaCertificateReference(ctx, caCertRef, gw, configMaps, secrets)
-			if err != nil {
-				return out, err
-			}
-			if cred.Namespace != namespace && !grants.SecretAllowed(ctx, schematypes.GvkFromObject(gw), cred.ResourceName, namespace) {
+			// Authorize cross-namespace refs before resolving the target, so status never
+			// reveals whether the referent exists when no ReferenceGrant allows it (CWE-203).
+			caNamespace, caResourceName := caCertificateResourceName(caCertRef, gw)
+			if caNamespace != namespace && !grants.SecretAllowed(ctx, schematypes.GvkFromObject(gw), caResourceName, namespace) {
 				return out, &ConfigError{
 					Reason: InvalidListenerRefNotPermitted,
 					Message: fmt.Sprintf(
 						"caCertificateRef %v/%v not accessible to a Gateway in namespace %q (missing a ReferenceGrant?)",
-						cred.Namespace, caCertRef.Name, namespace,
+						caNamespace, caCertRef.Name, namespace,
 					),
 				}
+			}
+			cred, err := buildCaCertificateReference(ctx, caCertRef, gw, configMaps, secrets)
+			if err != nil {
+				return out, err
 			}
 
 			out.Mode = istio.ServerTLSSettings_MUTUAL
@@ -2500,6 +2623,21 @@ func buildSecretReference(
 		}
 	}
 	return creds.ToKubernetesGatewayResource(secret.Namespace, secret.Name), nil
+}
+
+// caCertificateResourceName returns the CA reference's SDS resource identity
+// without fetching the referenced object, so authorization can run before
+// resolution. The returned resourceName matches SecretResource.ResourceName
+// produced by buildCaCertificateReference.
+func caCertificateResourceName(ref k8s.ObjectReference, gw controllers.Object) (namespace, resourceName string) {
+	namespace = ptr.OrDefault((*string)(ref.Namespace), gw.GetNamespace())
+	name := string(ref.Name)
+	resourceType := creds.KubernetesConfigMapType
+	if gatewaycommon.NormalizeReference(&ref.Group, &ref.Kind, config.GroupVersionKind{}) == gvk.Secret {
+		resourceType = creds.KubernetesGatewaySecretType
+	}
+	resourceName = fmt.Sprintf("%s://%s/%s%s", resourceType, namespace, name, creds.SdsCaSuffix)
+	return namespace, resourceName
 }
 
 func buildCaCertificateReference(
@@ -2727,6 +2865,8 @@ func GetStatus[I, IS any](spec I) IS {
 	case *k8s.GatewayClass:
 		return any(t.Status).(IS)
 	case *gatewayx.XBackendTrafficPolicy:
+		return any(t.Status).(IS)
+	case *gatewayx.XBackend:
 		return any(t.Status).(IS)
 	case *k8s.BackendTLSPolicy:
 		return any(t.Status).(IS)

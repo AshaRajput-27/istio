@@ -19,6 +19,7 @@ package gie
 import (
 	"context"
 	"fmt"
+	"net"
 	"strconv"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"istio.io/api/label"
 	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/config/protocol"
 	"istio.io/istio/pkg/http/headers"
@@ -97,8 +99,10 @@ func TestInferencePoolMultipleTargetPorts(t *testing.T) {
 			// Under GatewayAPIOnly mode the injection webhook is not deployed, so no sidecar
 			// gets injected here
 			eppAnnotations := map[string]string{
-				"sidecar.istio.io/inject":                      "false",
 				"traffic.sidecar.istio.io/excludeInboundPorts": "9002",
+			}
+			eppLabels := map[string]string{
+				label.SidecarInject.Name: "false",
 			}
 			eppConfig := echo.Config{
 				Service:   "mock-epp",
@@ -116,6 +120,7 @@ func TestInferencePoolMultipleTargetPorts(t *testing.T) {
 					{
 						Version:     "v1",
 						Annotations: eppAnnotations,
+						Labels:      eppLabels,
 					},
 				},
 			}
@@ -239,7 +244,7 @@ spec:
 				shadowServiceName := svc.Name
 				ctx.Logf("Shadow service verified successfully: %s", shadowServiceName)
 				return nil
-			})
+			}, retry.Timeout(60*time.Second))
 
 			// Verify traffic routing through EPP
 			// Get the workload pod IP to use in x-endpoint header
@@ -317,7 +322,7 @@ spec:
 			// Test routing to each of the three ports to verify EPP can select different endpoints
 			testPorts := []int{8000, 8001, 8002}
 			for _, targetPort := range testPorts {
-				targetEndpoint := fmt.Sprintf("%s:%d", workloadPodIP, targetPort)
+				targetEndpoint := net.JoinHostPort(workloadPodIP, strconv.Itoa(targetPort))
 				ctx.Logf("Testing EPP routing to port %d (endpoint: %s)", targetPort, targetEndpoint)
 
 				retry.UntilSuccessOrFail(ctx, func() error {

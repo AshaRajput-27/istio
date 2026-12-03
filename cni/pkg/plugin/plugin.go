@@ -47,8 +47,7 @@ import (
 )
 
 var (
-	injectAnnotationKey = annotation.SidecarInject.Name
-	sidecarStatusKey    = annotation.SidecarStatus.Name
+	sidecarStatusKey = annotation.SidecarStatus.Name
 
 	podRetrievalMaxRetries = 30
 	podRetrievalInterval   = 1 * time.Second
@@ -343,11 +342,7 @@ func doAddRun(args *skel.CmdArgs, conf *Config, kClient kubernetes.Interface, ru
 		return nil
 	}
 
-	val := pi.Annotations[injectAnnotationKey]
-	if lbl, labelPresent := pi.Labels[label.SidecarInject.Name]; labelPresent {
-		// The label is the new API; if both are present we prefer the label
-		val = lbl
-	}
+	val := pi.Labels[label.SidecarInject.Name]
 	if val != "" {
 		log.Debugf("contains inject annotation: %s", val)
 		if injectEnabled, err := strconv.ParseBool(val); err == nil {
@@ -431,7 +426,7 @@ func isAmbientPod(client kubernetes.Interface, podName, podNamespace string, sel
 		return false, fmt.Errorf("failed to get pod or namespace info: podErr=%v, nsErr=%v", podErr, nsErr)
 	}
 
-	return compiledSelectors.Matches(pod.Labels, pod.Annotations, ns.Labels), nil
+	return compiledSelectors.Matches(pod, ns.Labels), nil
 }
 
 // isCNIPod reports whether the CNI args look like our own istio-cni node agent pod.

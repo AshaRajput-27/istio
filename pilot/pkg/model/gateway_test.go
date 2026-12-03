@@ -22,6 +22,7 @@ import (
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/spiffe"
+	"istio.io/istio/pkg/test/util/assert"
 	"istio.io/istio/pkg/util/sets"
 )
 
@@ -442,6 +443,30 @@ func TestMergeGateways(t *testing.T) {
 	}
 }
 
+func TestMergedGatewayNames(t *testing.T) {
+	// Multiple servers from one gateway contribute only one name, and config order
+	// must not affect the ordering of the names used for scope and CDS comparisons.
+	a := makeConfig("z", "a", "*", "http", "HTTP", 80, "ingressgateway", "", networking.ServerTLSSettings_SIMPLE, nil, "")
+	z := makeConfig("a", "z", "*", "http", "HTTP", 80, "ingressgateway", "", networking.ServerTLSSettings_SIMPLE, nil, "")
+	a.Spec.(*networking.Gateway).Servers = append(a.Spec.(*networking.Gateway).Servers, &networking.Server{
+		Hosts: []string{"*"}, Port: &networking.Port{Number: 81, Name: "http-81", Protocol: "HTTP"},
+	})
+	invalid := config.Config{
+		Meta: config.Meta{Name: "invalid", Namespace: "a"},
+		Spec: &networking.Gateway{Servers: []*networking.Server{{Hosts: []string{"*"}}}},
+	}
+	for _, configs := range [][]config.Config{{z, a, invalid}, {invalid, a, z}} {
+		instances := make([]gatewayWithInstances, 0, len(configs))
+		for _, cfg := range configs {
+			instances = append(instances, gatewayWithInstances{cfg, true, nil})
+		}
+		merged := mergeGateways(instances, &Proxy{}, makePushContext())
+		assert.Equal(t, merged.GatewayNames, []string{"a/z", "z/a"})
+		assert.Equal(t, merged.GatewayScopeKey, GatewayScopeKey{Gateways: "a/z,z/a"})
+		assert.Equal(t, len(merged.GatewayNameForServer), 3)
+	}
+}
+
 func TestGetAutoPassthroughSNIHosts(t *testing.T) {
 	gateway := config.Config{
 		Meta: config.Meta{
@@ -503,6 +528,53 @@ func TestGetAutoPassthroughSNIHosts(t *testing.T) {
 	expectedHosts.InsertAll("a.apps.svc.cluster.local", "b.apps.svc.cluster.local")
 	if !hosts.Equals(expectedHosts) {
 		t.Errorf("expected to get: [a.apps.svc.cluster.local,b.apps.svc.cluster.local], got: %s", hosts.String())
+	}
+}
+
+func TestContainsIstioMutualTLSGatewayServer(t *testing.T) {
+	cases := []struct {
+		name     string
+		protocol string
+		mode     networking.ServerTLSSettings_TLSmode
+		want     bool
+	}{
+		{"TLS ISTIO_MUTUAL", "TLS", networking.ServerTLSSettings_ISTIO_MUTUAL, true},
+		{"HTTPS ISTIO_MUTUAL", "HTTPS", networking.ServerTLSSettings_ISTIO_MUTUAL, false},
+		{"TLS PASSTHROUGH", "TLS", networking.ServerTLSSettings_PASSTHROUGH, false},
+		{"HTTPS SIMPLE", "HTTPS", networking.ServerTLSSettings_SIMPLE, false},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := makeConfig("gateway", "istio-system", "*.example.com", "tls", tt.protocol, 443, "egressgateway", "", tt.mode, nil, "sa")
+			mgw := mergeGateways([]gatewayWithInstances{{gw, true, nil}}, &Proxy{}, makePushContext())
+			assert.Equal(t, mgw.ContainsIstioMutualTLSGatewayServer, tt.want)
+		})
+	}
+}
+
+// TestMergeGatewaysCrossNamespaceCredentialWhenGatewayAPIDisabled is a regression test: when
+// PILOT_ENABLE_GATEWAY_API is disabled the GatewayAPIController is nil. A Gateway whose credentialName
+// references a Secret in another namespace must not cause a nil pointer dereference in SecretAllowed,
+// and the cross-namespace reference must not be treated as verified.
+func TestMergeGatewaysCrossNamespaceCredentialWhenGatewayAPIDisabled(t *testing.T) {
+	proxy := makeProxy(func() *spiffe.Identity {
+		identity, _ := spiffe.ParseIdentity("spiffe://td/ns/ns/sa/sa")
+		return &identity
+	})
+	for _, cred := range []string{
+		"other-ns/foo",
+		"kubernetes://other-ns/foo",
+		fmt.Sprintf("kubernetes-gateway://%s/foo", AllowedNamespace),
+	} {
+		t.Run(cred, func(t *testing.T) {
+			gw := makeConfig("foo1", "ns", "foo.bar.com", "name1", "https", 443, "ingressgateway", "",
+				networking.ServerTLSSettings_MUTUAL, []string{cred}, "sa")
+			// GatewayAPIController is intentionally left nil (as it is when Gateway API is disabled).
+			mgw := mergeGateways([]gatewayWithInstances{{gw, true, nil}}, proxy, &PushContext{})
+			if mgw.VerifiedCertificateReferences.Len() != 0 {
+				t.Errorf("expected no verified certificate references, got %v", mgw.VerifiedCertificateReferences)
+			}
+		})
 	}
 }
 
@@ -591,11 +663,11 @@ func TestMergeGatewaysHttpsFirstBug(t *testing.T) {
 	})
 }
 
-func makeInternalConfig(name, namespace, host, portName, portProtocol string, portNumber uint32, gw, bind string,
-	mode networking.ServerTLSSettings_TLSmode, credNames []string, sa string,
-) config.Config {
-	c := makeConfig(name, namespace, host, portName, portProtocol, portNumber, gw, bind, mode, credNames, sa)
+func makeInternalConfig(name, namespace, host, sa string) config.Config {
+	c := makeConfig(name, namespace, host, "http", "HTTP", 80, "ingressgateway", "",
+		networking.ServerTLSSettings_SIMPLE, []string{}, sa)
 	c.Meta.Annotations[constants.InternalGatewaySemantics] = constants.GatewaySemanticsGateway
+	c.Meta.Synthesized = true
 	return c
 }
 
@@ -610,16 +682,25 @@ func TestFilterStrictGatewayMerging(t *testing.T) {
 		"http", "HTTP", 80, "ingressgateway", "", tlsSimple, noCreds, "sa")
 
 	// Managed GatewayAPI gateway (has InternalGatewaySemantics + non-empty service account)
-	managedGwapiNsA := makeInternalConfig("gwapi-gw1", "ns-a", "baz.example.com",
-		"http", "HTTP", 80, "ingressgateway", "", tlsSimple, noCreds, "sa")
+	managedGwapiNsA := makeInternalConfig("gwapi-gw1", "ns-a", "baz.example.com", "sa")
 
 	// Unmanaged GatewayAPI gateway (has InternalGatewaySemantics but empty service account = manual deployment)
-	unmanagedGwapiNsB := makeInternalConfig("gwapi-gw2", "ns-b", "qux.example.com",
-		"http", "HTTP", 80, "ingressgateway", "", tlsSimple, noCreds, "")
+	unmanagedGwapiNsB := makeInternalConfig("gwapi-gw2", "ns-b", "qux.example.com", "")
 
 	// Managed GatewayAPI gateway in ns-b
-	managedGwapiNsB := makeInternalConfig("gwapi-gw3", "ns-b", "quux.example.com",
+	managedGwapiNsB := makeInternalConfig("gwapi-gw3", "ns-b", "quux.example.com", "sa")
+
+	// Forged: carries the internal annotations (as if persisted by a user in the CRD store) but was not synthesized
+	// in-memory, so it must not be treated as a managed Gateway API gateway.
+	forgedNsB := makeInternalConfig("forged", "ns-b", "evil.example.com", "sa")
+	forgedNsB.Meta.Synthesized = false
+
+	// Listener from a ListenerSet in ns-b attached to the managed GatewayAPI gateway in ns-a
+	listenerSetNsB := makeConfig("ls-gw", "ns-b", "corge.example.com",
 		"http", "HTTP", 80, "ingressgateway", "", tlsSimple, noCreds, "sa")
+	listenerSetNsB.Meta.Annotations[constants.InternalGatewaySemantics] = constants.GatewaySemanticsGateway
+	listenerSetNsB.Meta.Annotations[constants.InternalParentNamespace] = "ns-a"
+	listenerSetNsB.Meta.Synthesized = true
 
 	toInstances := func(configs ...config.Config) []gatewayWithInstances {
 		var out []gatewayWithInstances
@@ -642,6 +723,16 @@ func TestFilterStrictGatewayMerging(t *testing.T) {
 		input    []gatewayWithInstances
 		expected []string
 	}{
+		{
+			name:     "forged annotations without provenance do not grant managed status",
+			input:    toInstances(forgedNsB, istioGwNsA, istioGwNsB),
+			expected: []string{"ns-b/forged", "ns-a/istio-gw1", "ns-b/istio-gw2"},
+		},
+		{
+			name:     "forged annotations do not escape namespace filtering when a real managed gwapi exists",
+			input:    toInstances(managedGwapiNsA, forgedNsB, istioGwNsA),
+			expected: []string{"ns-a/gwapi-gw1", "ns-a/istio-gw1"},
+		},
 		{
 			name:     "no gwapi gateways - no filtering",
 			input:    toInstances(istioGwNsA, istioGwNsB),
@@ -671,6 +762,11 @@ func TestFilterStrictGatewayMerging(t *testing.T) {
 			name:     "only managed gwapi - keep all",
 			input:    toInstances(managedGwapiNsA, managedGwapiNsB),
 			expected: []string{"ns-a/gwapi-gw1", "ns-b/gwapi-gw3"},
+		},
+		{
+			name:     "listenerset in ns-b counts as its parent's namespace - drop istio in ns-b",
+			input:    toInstances(managedGwapiNsA, listenerSetNsB, istioGwNsA, istioGwNsB),
+			expected: []string{"ns-a/gwapi-gw1", "ns-b/ls-gw", "ns-a/istio-gw1"},
 		},
 		{
 			name:     "order does not matter",

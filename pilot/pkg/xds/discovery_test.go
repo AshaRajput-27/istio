@@ -28,7 +28,9 @@ import (
 	"google.golang.org/grpc"
 
 	"istio.io/istio/pilot/pkg/model"
+	"istio.io/istio/pkg/cluster"
 	"istio.io/istio/pkg/config/schema/kind"
+	"istio.io/istio/pkg/test/util/assert"
 	"istio.io/istio/pkg/test/util/retry"
 	"istio.io/istio/pkg/util/sets"
 )
@@ -41,6 +43,68 @@ func createProxies(n int) []*Connection {
 		proxies = append(proxies, conn)
 	}
 	return proxies
+}
+
+func TestProxyUpdateByIP(t *testing.T) {
+	s := NewDiscoveryServer(&model.Environment{}, nil, nil)
+	t.Cleanup(s.Shutdown)
+
+	const primaryIP = "10.0.0.1"
+	const secondaryIP = "2001:db8::1"
+	addClient := func(id string, clusterID cluster.ID, ip string, initialized bool) *Connection {
+		con := newConnection("", nil)
+		con.SetID(id)
+		con.proxy = &model.Proxy{
+			ID:          "proxy",
+			IPAddresses: []string{ip, secondaryIP},
+			Metadata:    &model.NodeMetadata{ClusterID: clusterID},
+		}
+		s.addCon(con)
+		if initialized {
+			con.MarkInitialized()
+		}
+		return con
+	}
+
+	first := addClient("proxy-1", "cluster-a", primaryIP, true)
+	reconnect := addClient("proxy-2", "cluster-a", primaryIP, false)
+	otherCluster := addClient("proxy-3", "cluster-b", primaryIP, true)
+	otherIP := addClient("proxy-4", "cluster-a", "10.0.0.2", true)
+
+	assert.Equal(t, s.adsClientCount(), 4)
+	assert.Equal(t, len(s.AllClients()), 4)
+	assert.Equal(t, len(s.Clients()), 3)
+
+	s.ProxyUpdate("cluster-c", primaryIP)
+	s.ProxyUpdate("cluster-a", secondaryIP)
+	assert.Equal(t, s.pushQueue.Pending(), 0)
+
+	assertPush := func(clusterID cluster.ID, want *Connection) {
+		t.Helper()
+		s.ProxyUpdate(clusterID, primaryIP)
+		assert.Equal(t, s.pushQueue.Pending(), 1)
+		got, _, _ := s.pushQueue.Dequeue()
+		assert.Equal(t, got.ID(), want.ID())
+		s.pushQueue.MarkDone(got)
+	}
+	assertPush("cluster-a", first)
+	assertPush("cluster-b", otherCluster)
+
+	s.removeCon(first)
+	s.ProxyUpdate("cluster-a", primaryIP)
+	assert.Equal(t, s.pushQueue.Pending(), 0)
+	reconnect.MarkInitialized()
+	assertPush("cluster-a", reconnect)
+
+	s.removeCon(reconnect)
+	s.removeCon(otherCluster)
+	assert.Equal(t, s.adsClientCount(), 1)
+	assert.Equal(t, len(s.adsClients), 1)
+	s.ProxyUpdate("cluster-a", primaryIP)
+	assert.Equal(t, s.pushQueue.Pending(), 0)
+	s.removeCon(otherIP)
+	assert.Equal(t, s.adsClientCount(), 0)
+	assert.Equal(t, len(s.adsClients), 0)
 }
 
 func wgDoneOrTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
@@ -217,16 +281,26 @@ func TestDebounce(t *testing.T) {
 		{
 			name: "Should not debounce partial pushes",
 			test: func(updateCh chan *model.PushRequest, expect func(partial, full int32)) {
-				updateCh <- &model.PushRequest{Forced: true, ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
+				updateCh <- &model.PushRequest{ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
 				expect(1, 0)
-				updateCh <- &model.PushRequest{Forced: true, ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
+				updateCh <- &model.PushRequest{ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
 				expect(2, 0)
-				updateCh <- &model.PushRequest{Forced: true, ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
+				updateCh <- &model.PushRequest{ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
 				expect(3, 0)
-				updateCh <- &model.PushRequest{Forced: true, ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
+				updateCh <- &model.PushRequest{ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
 				expect(4, 0)
-				updateCh <- &model.PushRequest{Forced: true, ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
+				updateCh <- &model.PushRequest{ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
 				expect(5, 0)
+			},
+		},
+		{
+			name: "Should initialize forced endpoint pushes",
+			test: func(updateCh chan *model.PushRequest, expect func(partial, full int32)) {
+				updateCh <- &model.PushRequest{
+					Forced:         true,
+					ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"}),
+				}
+				expect(0, 1)
 			},
 		},
 		{
@@ -249,10 +323,10 @@ func TestDebounce(t *testing.T) {
 			test: func(updateCh chan *model.PushRequest, expect func(partial, full int32)) {
 				updateCh <- &model.PushRequest{Forced: true}
 				updateCh <- &model.PushRequest{Forced: true}
-				updateCh <- &model.PushRequest{Forced: true, ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
-				updateCh <- &model.PushRequest{Forced: true, ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
+				updateCh <- &model.PushRequest{ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
+				updateCh <- &model.PushRequest{ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
 				expect(2, 1)
-				updateCh <- &model.PushRequest{Forced: true, ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
+				updateCh <- &model.PushRequest{ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"})}
 				expect(3, 1)
 			},
 		},
@@ -294,8 +368,8 @@ func TestDebounce(t *testing.T) {
 
 			wg := sync.WaitGroup{}
 
-			fakePush := func(req *model.PushRequest) {
-				if !model.OnlyHasConfigsOfKind(req.ConfigsUpdated, kind.Endpoints) {
+			fakePush := func(req *model.PushRequest, initializePushContext bool) {
+				if initializePushContext {
 					select {
 					case pushingCh <- struct{}{}:
 					default:
@@ -306,6 +380,10 @@ func TestDebounce(t *testing.T) {
 					time.Sleep(opts.debounceMax * 2)
 					<-pushingCh
 				} else {
+					if !model.OnlyHasConfigsOfKind(req.ConfigsUpdated, kind.Endpoints) {
+						errCh <- fmt.Errorf("push without initialization was not endpoint-only")
+						return
+					}
 					atomic.AddInt32(&partialPushes, 1)
 				}
 			}
@@ -344,6 +422,68 @@ func TestDebounce(t *testing.T) {
 			close(stopCh)
 			wg.Wait()
 		})
+	}
+}
+
+func TestShouldDebounce(t *testing.T) {
+	for _, enableEDS := range []bool{true, false} {
+		for _, enableWDS := range []bool{true, false} {
+			t.Run(fmt.Sprintf("EDS=%v/WDS=%v", enableEDS, enableWDS), func(t *testing.T) {
+				opts := DebounceOptions{
+					enableEDSDebounce: enableEDS,
+					enableWDSDebounce: enableWDS,
+				}
+				for _, tt := range []struct {
+					name         string
+					kinds        []kind.Kind
+					forced       bool
+					wantDebounce bool
+				}{
+					{name: "EDS", kinds: []kind.Kind{kind.Endpoints}, wantDebounce: enableEDS},
+					{name: "WDS", kinds: []kind.Kind{kind.Address}, wantDebounce: enableWDS},
+					{name: "multiple addresses", kinds: []kind.Kind{kind.Address, kind.Address}, wantDebounce: enableWDS},
+					{name: "forced EDS", kinds: []kind.Kind{kind.Endpoints}, forced: true, wantDebounce: true},
+					{name: "forced WDS", kinds: []kind.Kind{kind.Address}, forced: true, wantDebounce: true},
+					{name: "EDS and WDS", kinds: []kind.Kind{kind.Endpoints, kind.Address}, wantDebounce: enableEDS || enableWDS},
+					{name: "forced EDS and WDS", kinds: []kind.Kind{kind.Endpoints, kind.Address}, forced: true, wantDebounce: true},
+					{name: "EDS and config", kinds: []kind.Kind{kind.Endpoints, kind.ServiceEntry}, wantDebounce: true},
+					{name: "WDS and config", kinds: []kind.Kind{kind.Address, kind.ServiceEntry}, wantDebounce: true},
+					{name: "EDS and WDS and config", kinds: []kind.Kind{kind.Endpoints, kind.Address, kind.ServiceEntry}, wantDebounce: true},
+					{name: "config", kinds: []kind.Kind{kind.ServiceEntry}, wantDebounce: true},
+					{name: "no configs", wantDebounce: true},
+				} {
+					t.Run(tt.name, func(t *testing.T) {
+						configs := sets.New[model.ConfigKey]()
+						for i, k := range tt.kinds {
+							configs.Insert(model.ConfigKey{Kind: k, Name: fmt.Sprintf("test-%d", i)})
+						}
+						req := &model.PushRequest{ConfigsUpdated: configs, Forced: tt.forced}
+						assert.Equal(t, opts.shouldDebounce(req), tt.wantDebounce)
+					})
+				}
+			})
+		}
+	}
+}
+
+func TestPushCanReusePushContext(t *testing.T) {
+	env := model.NewEnvironment()
+	push := model.NewPushContext()
+	push.InitDone.Store(true)
+	env.SetPushContext(push)
+
+	server := NewDiscoveryServer(env, nil, nil)
+	defer server.Shutdown()
+	req := &model.PushRequest{
+		ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "test"}),
+	}
+	server.Push(req, false)
+
+	if got := env.PushContext(); got != push {
+		t.Fatal("endpoint-only push replaced the global push context")
+	}
+	if req.Push != push {
+		t.Fatal("endpoint-only push did not use the existing global push context")
 	}
 }
 

@@ -110,6 +110,13 @@ func TestRender(t *testing.T) {
 			diffSelect:  "Deployment:*:istio-ingress",
 		},
 		{
+			desc:        "gateway-daemonset-update-strategy",
+			releaseName: "istio-ingress",
+			namespace:   "istio-ingress",
+			chartName:   "gateway",
+			diffSelect:  "DaemonSet:*:istio-ingress",
+		},
+		{
 			desc:        "gateway-env-var-from",
 			releaseName: "istio-ingress",
 			namespace:   "istio-ingress",
@@ -132,6 +139,27 @@ func TestRender(t *testing.T) {
 		},
 		{
 			desc:        "gateway-service-selector-labels",
+			releaseName: "istio-ingress",
+			namespace:   "istio-ingress",
+			chartName:   "gateway",
+			diffSelect:  "Service:*:istio-ingress",
+		},
+		{
+			desc:        "gateway-selector-labels",
+			releaseName: "istio-ingress",
+			namespace:   "istio-ingress",
+			chartName:   "gateway",
+			diffSelect:  "Deployment:*:istio-ingress",
+		},
+		{
+			desc:        "gateway-selector-labels-service",
+			releaseName: "istio-ingress",
+			namespace:   "istio-ingress",
+			chartName:   "gateway",
+			diffSelect:  "Service:*:istio-ingress",
+		},
+		{
+			desc:        "gateway-selector-labels-override",
 			releaseName: "istio-ingress",
 			namespace:   "istio-ingress",
 			chartName:   "gateway",
@@ -324,6 +352,21 @@ func TestRender(t *testing.T) {
 			namespace:   "istio-system",
 			chartName:   "base",
 			diffSelect:  "ValidatingWebhookConfiguration:*:istiod-default-validator",
+		},
+		{
+			desc:        "default-webhook-failure-policy",
+			releaseName: "istiod",
+			namespace:   "istio-system",
+			chartName:   "default",
+			diffSelect:  "ValidatingWebhookConfiguration:*:istiod-default-validator",
+		},
+		{
+			desc:        "default-webhook-upgrade",
+			releaseName: "istiod",
+			namespace:   "istio-system",
+			chartName:   "default",
+			diffSelect:  "ValidatingWebhookConfiguration:*:istiod-default-validator",
+			isUpgrade:   true,
 		},
 		{
 			desc:        "istiod-waypoint-workload-socket",

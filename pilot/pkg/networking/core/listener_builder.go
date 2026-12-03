@@ -46,6 +46,7 @@ import (
 	"istio.io/istio/pkg/config/protocol"
 	"istio.io/istio/pkg/log"
 	"istio.io/istio/pkg/proto"
+	"istio.io/istio/pkg/util/sets"
 	"istio.io/istio/pkg/wellknown"
 )
 
@@ -65,6 +66,11 @@ type ListenerBuilder struct {
 	virtualInboundListener  *listener.Listener
 
 	envoyFilterWrapper *model.MergedEnvoyFilterWrapper
+
+	// gatewayWildcardTLSTargets are the wildcard DYNAMIC_DNS destinations of the ISTIO_MUTUAL gateway chains built so
+	// far, by key. They become the filter chains of the gateway wildcard TLS internal listener.
+	gatewayWildcardTLSTargets    []gatewayWildcardTLSTarget
+	gatewayWildcardTLSTargetKeys sets.String
 
 	// connectionSettings caches the resolved ProxyConfig ConnectionSettings for this proxy,
 	// with EDGE profile defaults applied for Router proxies. Computed once in NewListenerBuilder.
@@ -89,6 +95,7 @@ func NewListenerBuilder(node *model.Proxy, push *model.PushContext) *ListenerBui
 		node:               node,
 		push:               push,
 		connectionSettings: resolveConnectionSettings(node, push),
+		envoyFilterWrapper: push.EnvoyFilters(node),
 	}
 	builder.authnBuilder = authn.NewBuilder(push, node)
 	builder.authzBuilder = authz.NewBuilder(authz.Local, push, node, node.Type == model.Waypoint)
@@ -184,7 +191,6 @@ func (lb *ListenerBuilder) patchOneListener(l *listener.Listener, ctx networking
 }
 
 func (lb *ListenerBuilder) patchListeners() {
-	lb.envoyFilterWrapper = lb.push.EnvoyFilters(lb.node)
 	if lb.envoyFilterWrapper == nil {
 		return
 	}
@@ -476,21 +482,41 @@ func (lb *ListenerBuilder) buildHTTPConnectionManager(httpOpts *httpListenerOpts
 		// Metadata exchange filter needs to be added before any other HTTP filters are added. This is done to
 		// ensure that mx filter comes before HTTP RBAC filter. This is related to https://github.com/istio/istio/issues/41066
 		filters = appendMxFilter(httpOpts, filters)
+		if fccd := httpOpts.connectionManager.GetForwardClientCertDetails(); lb.node.Type == model.SidecarProxy &&
+			httpOpts.hbone && httpOpts.class == istionetworking.ListenerClassSidecarInbound &&
+			(fccd == hcm.HttpConnectionManager_APPEND_FORWARD || fccd == hcm.HttpConnectionManager_SANITIZE_SET) {
+			// synthensize XFCC if permitted
+			// See: https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/network/http_connection_manager/v3/http_connection_manager.proto
+			filters = append(filters, xdsfilters.SidecarXFCCClientIdentityFilter(fccd == hcm.HttpConnectionManager_SANITIZE_SET))
+		}
 		// TODO: how to deal with ext-authz? It will be in the ordering twice
 		filters = append(filters, lb.authzCustomBuilder.BuildHTTP(httpOpts.class)...)
 		filters = extension.PopAppendHTTPTrafficExtension(filters, trafficExtensions, extensions.TrafficExtension_AUTHN)
 		filters = append(filters, lb.authnBuilder.BuildHTTP(httpOpts.class)...)
 		filters = extension.PopAppendHTTPTrafficExtension(filters, trafficExtensions, extensions.TrafficExtension_AUTHZ)
-		filters = append(filters, lb.authzBuilder.BuildHTTP(httpOpts.class)...)
+
+		// Separate RBAC filters which can be overridden by per-route configuration,
+		// so they are ran after filters which may clear the route cache. Per-route
+		// ALLOW/DENY configuration must have an RBAC filter to override, thus when
+		// no listener-scoped ALLOW or DENY RBAC filters exist, we have to create
+		// an empty RBAC filter to allow per-route overrides.
+		rbacFilters, routeOverridableRBACFilters := authz.PartitionRouteOverridableRBACFilters(
+			lb.node, httpOpts.class, lb.authzBuilder.BuildHTTP(httpOpts.class))
+		filters = append(filters, rbacFilters...)
 		// TODO: these feel like the wrong place to insert, but this retains backwards compatibility with the original implementation
 		filters = extension.PopAppendHTTPTrafficExtension(filters, trafficExtensions, extensions.TrafficExtension_STATS)
 		filters = extension.PopAppendHTTPTrafficExtension(filters, trafficExtensions, extensions.TrafficExtension_UNSPECIFIED)
-		// Add ExtProc per listener only if the Gateway has any inferencePool attached to it
-		if kubeGwName, ok := lb.node.Labels[label.IoK8sNetworkingGatewayGatewayName.Name]; ok {
+		// Add ExtProc per listener only if the Gateway has any inferencePool attached to it.
+		// GatewayAPIController is nil when PILOT_ENABLE_GATEWAY_API is disabled, in which case no
+		// inference pools can exist; guard against it since the gateway-name label is attacker-settable.
+		if kubeGwName, ok := lb.node.Labels[label.IoK8sNetworkingGatewayGatewayName.Name]; ok && lb.push.GatewayAPIController != nil {
 			if lb.push.GatewayAPIController.HasInferencePool(types.NamespacedName{Name: kubeGwName, Namespace: lb.node.GetNamespace()}) {
 				filters = append(filters, xdsfilters.InferencePoolExtProc)
 			}
 		}
+		// WARNING: Filters which rely on the route remaining unchanged need to be placed
+		// last, in case another filter in the chain clears the routing cache.
+		filters = append(filters, routeOverridableRBACFilters...)
 	}
 
 	if httpOpts.protocol == protocol.GRPCWeb {

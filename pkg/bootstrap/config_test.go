@@ -15,12 +15,15 @@
 package bootstrap
 
 import (
+	"math"
 	"os"
 	"reflect"
 	"regexp"
 	"testing"
 
+	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	. "github.com/onsi/gomega"
+	wrappers "google.golang.org/protobuf/types/known/wrapperspb"
 	"k8s.io/kubectl/pkg/util/fieldpath"
 
 	"istio.io/api/mesh/v1alpha1"
@@ -115,6 +118,14 @@ func TestGetNodeMetaData(t *testing.T) {
 	g.Expect(node.RawMetadata["OWNER"]).To(Equal(expectOwner))
 	g.Expect(node.RawMetadata["WORKLOAD_NAME"]).To(Equal(expectWorkloadName))
 	g.Expect(node.Metadata.Labels[model.LocalityLabel]).To(Equal("region/zone/subzone"))
+}
+
+func TestGetNodeMetaDataDeltaNDS(t *testing.T) {
+	t.Setenv(IstioMetaPrefix+"DELTA_NDS", "true")
+	node, err := GetNodeMetaData(MetadataOptions{ID: "test", Envs: os.Environ()})
+	g := NewWithT(t)
+	g.Expect(err).Should(BeNil())
+	g.Expect(node.Metadata.DeltaNDS).To(Equal(model.StringBool(true)))
 }
 
 func TestGetNodeMetaDataSecureMetricsPorts(t *testing.T) {
@@ -393,6 +404,150 @@ func TestZoneAwareRoutingTemplateParam(t *testing.T) {
 			got, _ := params["enable_self_discovery"].(bool)
 			if got != tc.want {
 				t.Errorf("enable_self_discovery = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHBONEConnectWaitBootstrapMetadata(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		envs     []string
+		metadata map[string]string
+		want     bool
+	}{
+		{name: "unset"},
+		{name: "environment enabled", envs: []string{"ISTIO_META_ENABLE_HBONE_CONNECT_WAIT=true"}, want: true},
+		{name: "environment disabled", envs: []string{"ISTIO_META_ENABLE_HBONE_CONNECT_WAIT=false"}},
+		{name: "proxy metadata enabled", metadata: map[string]string{"ISTIO_META_ENABLE_HBONE_CONNECT_WAIT": "true"}, want: true},
+		{name: "proxy metadata disabled", metadata: map[string]string{"ISTIO_META_ENABLE_HBONE_CONNECT_WAIT": "false"}},
+		{
+			name: "environment overrides proxy metadata", envs: []string{"ISTIO_META_ENABLE_HBONE_CONNECT_WAIT=false"},
+			metadata: map[string]string{"ISTIO_META_ENABLE_HBONE_CONNECT_WAIT": "true"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			node, err := GetNodeMetaData(MetadataOptions{
+				ID:          "sidecar~1.2.3.4~app.default~cluster.local",
+				Envs:        tt.envs,
+				ProxyConfig: &v1alpha1.ProxyConfig{ProxyMetadata: tt.metadata},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bool(node.Metadata.EnableHBONEConnectWait) != tt.want {
+				t.Fatalf("CONNECT wait enabled = %v, want %v", node.Metadata.EnableHBONEConnectWait, tt.want)
+			}
+			if tt.want && node.RawMetadata["ENABLE_HBONE_CONNECT_WAIT"] != "true" {
+				t.Fatal("missing CONNECT wait flag in bootstrap node metadata")
+			}
+		})
+	}
+}
+
+func TestGlobalDownstreamConnectionLimitPrecedence(t *testing.T) {
+	tests := []struct {
+		name     string
+		node     *model.Node
+		expected int
+	}{
+		{
+			name: "connection_settings takes precedence over metadata",
+			node: &model.Node{
+				Metadata: &model.BootstrapNodeMetadata{
+					NodeMetadata: model.NodeMetadata{
+						ProxyConfig: &model.NodeMetaProxyConfig{
+							ConnectionSettings: &v1alpha1.ProxyConfig_ConnectionSettings{
+								GlobalDownstreamConnectionLimit: &wrappers.Int32Value{Value: 25000},
+							},
+							ProxyMetadata: map[string]string{
+								GlobalDownstreamMaxConnections: "10000",
+							},
+						},
+					},
+				},
+				Locality: &core.Locality{},
+			},
+			expected: 25000,
+		},
+		{
+			name: "connection_settings takes precedence over runtime",
+			node: &model.Node{
+				Metadata: &model.BootstrapNodeMetadata{
+					NodeMetadata: model.NodeMetadata{
+						ProxyConfig: &model.NodeMetaProxyConfig{
+							ConnectionSettings: &v1alpha1.ProxyConfig_ConnectionSettings{
+								GlobalDownstreamConnectionLimit: &wrappers.Int32Value{Value: 30000},
+							},
+							RuntimeValues: map[string]string{
+								"overload.global_downstream_max_connections": "5000",
+							},
+						},
+					},
+				},
+				Locality: &core.Locality{},
+			},
+			expected: 30000,
+		},
+		{
+			name: "metadata used when connection_settings not set",
+			node: &model.Node{
+				Metadata: &model.BootstrapNodeMetadata{
+					NodeMetadata: model.NodeMetadata{
+						ProxyConfig: &model.NodeMetaProxyConfig{
+							ProxyMetadata: map[string]string{
+								GlobalDownstreamMaxConnections: "10000",
+							},
+						},
+					},
+				},
+				Locality: &core.Locality{},
+			},
+			expected: 10000,
+		},
+		{
+			name: "runtime used when nothing else set",
+			node: &model.Node{
+				Metadata: &model.BootstrapNodeMetadata{
+					NodeMetadata: model.NodeMetadata{
+						ProxyConfig: &model.NodeMetaProxyConfig{
+							RuntimeValues: map[string]string{
+								"overload.global_downstream_max_connections": "5000",
+							},
+						},
+					},
+				},
+				Locality: &core.Locality{},
+			},
+			expected: 5000,
+		},
+		{
+			name: "default when nothing set",
+			node: &model.Node{
+				Metadata: &model.BootstrapNodeMetadata{
+					NodeMetadata: model.NodeMetadata{
+						ProxyConfig: &model.NodeMetaProxyConfig{},
+					},
+				},
+				Locality: &core.Locality{},
+			},
+			expected: math.MaxInt32,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := getNodeMetadataOptions(tt.node, "")
+			params, err := option.NewTemplateParams(opts...)
+			if err != nil {
+				t.Fatalf("NewTemplateParams failed: %v", err)
+			}
+			got, ok := params["global_downstream_max_connections"]
+			if !ok {
+				t.Fatal("global_downstream_max_connections not found in template params")
+			}
+			if got != tt.expected {
+				t.Errorf("global_downstream_max_connections = %v, want %v", got, tt.expected)
 			}
 		})
 	}

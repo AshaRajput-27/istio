@@ -21,6 +21,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"path"
 	"regexp"
@@ -30,6 +31,7 @@ import (
 
 	"github.com/hashicorp/go-multierror"
 	"github.com/lestrrat-go/jwx/jwk"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"istio.io/api/annotation"
 	extensions "istio.io/api/extensions/v1alpha1"
@@ -40,6 +42,7 @@ import (
 	security_beta "istio.io/api/security/v1beta1"
 	telemetry "istio.io/api/telemetry/v1alpha1"
 	type_beta "istio.io/api/type/v1beta1"
+	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/networking/serviceentry"
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/constants"
@@ -88,31 +91,6 @@ const (
 )
 
 var (
-	// envoy supported retry on header values
-	supportedRetryOnPolicies = sets.New(
-		// 'x-envoy-retry-on' supported policies:
-		// https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter.html#x-envoy-retry-on
-		"5xx",
-		"gateway-error",
-		"reset",
-		"reset-before-request",
-		"connect-failure",
-		"retriable-4xx",
-		"refused-stream",
-		"retriable-status-codes",
-		"retriable-headers",
-		"envoy-ratelimited",
-		"http3-post-connect-failure",
-
-		// 'x-envoy-retry-grpc-on' supported policies:
-		// https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter#x-envoy-retry-grpc-on
-		"cancelled",
-		"deadline-exceeded",
-		"internal",
-		"resource-exhausted",
-		"unavailable",
-	)
-
 	// golang supported methods: https://golang.org/src/net/http/method.go
 	supportedCORSMethods = sets.New[string](
 		http.MethodGet,
@@ -214,13 +192,11 @@ func validateMetadata(f ValidateFunc) ValidateFunc {
 		if _, f := config.Annotations[constants.AlwaysReject]; f {
 			return nil, fmt.Errorf("%q annotation found, rejecting", constants.AlwaysReject)
 		}
-		if _, f := config.Annotations[constants.InternalParentNamespace]; f {
-			// This internal annotation escalations privileges; ban it from use for external resources.
-			return nil, fmt.Errorf("%q annotation found, this may not be set by users", constants.InternalParentNamespace)
-		}
-		if _, f := config.Annotations[constants.InternalParentNames]; f {
-			// This internal annotation escalations privileges; ban it from use for external resources.
-			return nil, fmt.Errorf("%q annotation found, this may not be set by users", constants.InternalParentNames)
+		for _, a := range constants.UserForbiddenInternalAnnotations {
+			if _, f := config.Annotations[a]; f {
+				// These internal annotations escalate privileges; ban them from use for external resources.
+				return nil, fmt.Errorf("%q annotation found, this may not be set by users", a)
+			}
 		}
 		return f(config)
 	}
@@ -406,54 +382,61 @@ func ValidateUnixAddress(addr string) error {
 }
 
 // ValidateGateway checks gateway specifications
-var ValidateGateway = RegisterValidateFunc("ValidateGateway",
-	func(cfg config.Config) (Warning, error) {
-		name := cfg.Name
+var ValidateGateway = RegisterValidateFunc("ValidateGateway", validateGatewayUnwrapped)
 
-		// Check if this was converted from a k8s gateway-api resource
-		gatewaySemantics := cfg.Annotations[constants.InternalGatewaySemantics] == constants.GatewaySemanticsGateway
+// validateGatewayUnwrapped contains the actual Gateway validation logic, without the
+// validateMetadata wrapping (which bans internal-only annotations such as
+// InternalGatewaySemantics from user input). It is split out for tests that need to validate
+// Gateway configs carrying internally-generated annotations, simulating output of the
+// k8s gateway-api controller rather than user-submitted input. Production code should use
+// ValidateGateway instead, which rejects configs where those annotations were user-set.
+func validateGatewayUnwrapped(cfg config.Config) (Warning, error) {
+	name := cfg.Name
 
-		v := Validation{}
+	// Check if this was converted from a k8s gateway-api resource
+	gatewaySemantics := cfg.Annotations[constants.InternalGatewaySemantics] == constants.GatewaySemanticsGateway
 
-		// Gateway name must conform to the DNS label format (no dots)
-		if !labels.IsDNS1123Label(name) && !gatewaySemantics {
-			v = AppendValidation(v, fmt.Errorf("invalid gateway name: %q", name))
-		}
-		value, ok := cfg.Spec.(*networking.Gateway)
-		if !ok {
-			v = AppendValidation(v, fmt.Errorf("cannot cast to gateway: %#v", cfg.Spec))
-			return v.Unwrap()
-		}
+	v := Validation{}
 
-		if len(value.Servers) == 0 {
-			v = AppendValidation(v, fmt.Errorf("gateway must have at least one server"))
-		} else {
-			for _, server := range value.Servers {
-				v = AppendValidation(v, validateServer(server, gatewaySemantics))
-			}
-		}
-
-		// Ensure unique port names
-		portNames := make(map[string]bool)
-
-		for _, s := range value.Servers {
-			if s == nil {
-				v = AppendValidation(v, fmt.Errorf("server may not be nil"))
-				continue
-			}
-			if s.Port != nil {
-				if portNames[s.Port.Name] {
-					v = AppendValidation(v, fmt.Errorf("port names in servers must be unique: duplicate name %s", s.Port.Name))
-				}
-				portNames[s.Port.Name] = true
-				if !protocol.Parse(s.Port.Protocol).IsHTTP() && s.GetTls().GetHttpsRedirect() {
-					v = AppendValidation(v, WrapWarning(fmt.Errorf("tls.httpsRedirect should only be used with http servers")))
-				}
-			}
-		}
-
+	// Gateway name must conform to the DNS label format (no dots)
+	if !labels.IsDNS1123Label(name) && !gatewaySemantics {
+		v = AppendValidation(v, fmt.Errorf("invalid gateway name: %q", name))
+	}
+	value, ok := cfg.Spec.(*networking.Gateway)
+	if !ok {
+		v = AppendValidation(v, fmt.Errorf("cannot cast to gateway: %#v", cfg.Spec))
 		return v.Unwrap()
-	})
+	}
+
+	if len(value.Servers) == 0 {
+		v = AppendValidation(v, fmt.Errorf("gateway must have at least one server"))
+	} else {
+		for _, server := range value.Servers {
+			v = AppendValidation(v, validateServer(server, gatewaySemantics))
+		}
+	}
+
+	// Ensure unique port names
+	portNames := make(map[string]bool)
+
+	for _, s := range value.Servers {
+		if s == nil {
+			v = AppendValidation(v, fmt.Errorf("server may not be nil"))
+			continue
+		}
+		if s.Port != nil {
+			if portNames[s.Port.Name] {
+				v = AppendValidation(v, fmt.Errorf("port names in servers must be unique: duplicate name %s", s.Port.Name))
+			}
+			portNames[s.Port.Name] = true
+			if !protocol.Parse(s.Port.Protocol).IsHTTP() && s.GetTls().GetHttpsRedirect() {
+				v = AppendValidation(v, WrapWarning(fmt.Errorf("tls.httpsRedirect should only be used with http servers")))
+			}
+		}
+	}
+
+	return v.Unwrap()
+}
 
 func validateServer(server *networking.Server, gatewaySemantics bool) (v Validation) {
 	if server == nil {
@@ -525,6 +508,34 @@ func validateServerBind(port *networking.Port, bind string) (errs error) {
 	return errs
 }
 
+func validateALPNProtocols(tls *networking.ServerTLSSettings) (v Validation) {
+	if len(tls.AlpnProtocols) == 0 {
+		return v
+	}
+	// ALPN is only advertised by the proxy when it terminates TLS itself.
+	switch tls.Mode {
+	case networking.ServerTLSSettings_SIMPLE, networking.ServerTLSSettings_MUTUAL,
+		networking.ServerTLSSettings_OPTIONAL_MUTUAL:
+	default:
+		v = AppendWarningf(v, "%v mode does not advertise ALPN protocols, alpnProtocols will be ignored", tls.Mode)
+	}
+
+	duplicates := sets.New[string]()
+	seen := sets.New[string]()
+	for _, alpn := range tls.AlpnProtocols {
+		if security.IsInvalidALPNProtocol(alpn) {
+			v = AppendValidation(v,
+				fmt.Errorf("invalid ALPN protocol %q: must be between 1 and 255 characters and must not contain a comma", alpn))
+		} else if seen.InsertContains(alpn) {
+			duplicates.Insert(alpn)
+		}
+	}
+	if len(duplicates) > 0 {
+		v = AppendWarningf(v, "ignoring duplicate ALPN protocols: %v", sets.SortedList(duplicates))
+	}
+	return v
+}
+
 func validateTLSOptions(tls *networking.ServerTLSSettings) (v Validation) {
 	if tls == nil {
 		// no tls config at all is valid
@@ -554,6 +565,8 @@ func validateTLSOptions(tls *networking.ServerTLSSettings) (v Validation) {
 	if len(duplicateCiphers) > 0 {
 		v = AppendWarningf(v, "ignoring duplicate cipher suites: %v", sets.SortedList(duplicateCiphers))
 	}
+
+	v = AppendValidation(v, validateALPNProtocols(tls))
 
 	if tls.Mode == networking.ServerTLSSettings_ISTIO_MUTUAL {
 		// ISTIO_MUTUAL TLS mode uses either SDS or default certificate mount paths
@@ -1077,7 +1090,18 @@ func validateTrafficPolicy(configNamespace string, policy *networking.TrafficPol
 		agent.ValidateTLS(configNamespace, policy.Tls),
 		validatePortTrafficPolicies(configNamespace, policy.PortLevelSettings),
 		validateTunnelSettings(policy.Tunnel),
-		validateProxyProtocol(policy.ProxyProtocol))
+		validateProxyProtocol(policy.ProxyProtocol),
+		validateRetryBudget(policy.RetryBudget))
+}
+
+func validateRetryBudget(retryBudget *networking.TrafficPolicy_RetryBudget) (errs error) {
+	if retryBudget == nil {
+		return errs
+	}
+	if p := retryBudget.Percent; p != nil && (p.GetValue() < 0 || p.GetValue() > 100) {
+		errs = appendErrors(errs, fmt.Errorf("retry budget percent must be between 0 and 100: %v", p.GetValue()))
+	}
+	return errs
 }
 
 func validateProxyProtocol(proxyProtocol *networking.TrafficPolicy_ProxyProtocol) (errs error) {
@@ -1256,6 +1280,37 @@ func validateLoadBalancer(settings *networking.LoadBalancerSettings, outlier *ne
 		}
 	}
 
+	if bu := settings.GetBackendUtilization(); bu != nil {
+		for name, dur := range map[string]*durationpb.Duration{
+			"weightStabilizationPeriod": bu.GetWeightStabilizationPeriod(),
+			"weightExpirationPeriod":    bu.GetWeightExpirationPeriod(),
+			"weightUpdatePeriod":        bu.GetWeightUpdatePeriod(),
+		} {
+			if dur != nil && dur.AsDuration() < 0 {
+				errs = AppendValidation(errs, fmt.Errorf("%s must not be negative", name))
+			}
+		}
+		if p := bu.GetWeightUpdatePeriod(); p != nil && p.AsDuration() > 0 && p.AsDuration() < 100*time.Millisecond {
+			warn := "backendUtilization weightUpdatePeriod is less than the 100ms minimum and will be capped at 100ms"
+			scope.Warnf(warn)
+			errs = AppendValidation(errs, WrapWarning(errors.New(warn)))
+		}
+		for _, name := range bu.GetMetricNamesForComputingUtilization() {
+			if name == "" {
+				errs = AppendValidation(errs, fmt.Errorf("metricNamesForComputingUtilization entries must not be empty"))
+			}
+		}
+		// Envoy rejects a cluster combining load_balancing_policy with zone_aware_lb_config or
+		// locality_weighted_lb_config, so those are dropped when backendUtilization is used.
+		// Priority based failover still applies, but zone-aware routing and locality weighting do not.
+		if settings.GetLocalityLbSetting() != nil || settings.GetZoneAwareLbSetting() != nil {
+			warn := "backendUtilization is not compatible with localityLbSetting or zoneAwareLbSetting; " +
+				"zone-aware routing and locality weighting will not be applied"
+			scope.Warnf(warn)
+			errs = AppendValidation(errs, WrapWarning(errors.New(warn)))
+		}
+	}
+
 	if settings.LocalityLbSetting != nil && settings.ZoneAwareLbSetting != nil {
 		errs = AppendValidation(errs, fmt.Errorf("only one of localityLbSetting and zoneAwareLbSetting can be set"))
 	}
@@ -1312,13 +1367,14 @@ func validatePortTrafficPolicies(configNamespace string, pls []*networking.Traff
 			errs = appendErrors(errs, fmt.Errorf("portTrafficPolicy must have valid port"))
 		}
 		if t.OutlierDetection == nil && t.ConnectionPool == nil &&
-			t.LoadBalancer == nil && t.Tls == nil {
+			t.LoadBalancer == nil && t.Tls == nil && t.RetryBudget == nil {
 			errs = appendErrors(errs, fmt.Errorf("port traffic policy must have at least one field"))
 		} else {
 			errs = appendErrors(errs, validateOutlierDetection(t.OutlierDetection),
 				validateConnectionPool(t.ConnectionPool),
 				validateLoadBalancer(t.LoadBalancer, t.OutlierDetection),
-				agent.ValidateTLS(configNamespace, t.Tls))
+				agent.ValidateTLS(configNamespace, t.Tls),
+				validateRetryBudget(t.RetryBudget))
 		}
 	}
 	return errs
@@ -1340,9 +1396,9 @@ func IsNegativeDuration(in time.Duration) error {
 	return nil
 }
 
-func validatePolicyTargetReferences(targetRefs []*type_beta.PolicyTargetReference) (v Validation) {
+func validatePolicyTargetReferences(targetRefs []*type_beta.PolicyTargetReference, additionalAllowed ...config.GroupVersionKind) (v Validation) {
 	for _, r := range targetRefs {
-		v = AppendValidation(v, validatePolicyTargetReference(r))
+		v = AppendValidation(v, validatePolicyTargetReference(r, additionalAllowed...))
 	}
 	return v
 }
@@ -1355,7 +1411,7 @@ var allowedTargetRefs = []config.GroupVersionKind{
 	gvk.GatewayClass,
 }
 
-func validatePolicyTargetReference(targetRef *type_beta.PolicyTargetReference) (v Validation) {
+func validatePolicyTargetReference(targetRef *type_beta.PolicyTargetReference, additionalAllowed ...config.GroupVersionKind) (v Validation) {
 	if targetRef == nil {
 		return v
 	}
@@ -1367,12 +1423,14 @@ func validatePolicyTargetReference(targetRef *type_beta.PolicyTargetReference) (
 		v = appendErrorf(v, "targetRef namespace must not be set; cross namespace referencing is not supported")
 	}
 
-	canoncalGroup := targetRef.Group
-	if canoncalGroup == "" {
-		canoncalGroup = "core"
+	canonicalGroup := targetRef.Group
+	if canonicalGroup == "" {
+		canonicalGroup = "core"
 	}
-	allowed := slices.FindFunc(allowedTargetRefs, func(gvk config.GroupVersionKind) bool {
-		return gvk.Kind == targetRef.Kind && gvk.CanonicalGroup() == canoncalGroup
+	validTargetRefs := append([]config.GroupVersionKind(nil), allowedTargetRefs...)
+	validTargetRefs = append(validTargetRefs, additionalAllowed...)
+	allowed := slices.FindFunc(validTargetRefs, func(gvk config.GroupVersionKind) bool {
+		return gvk.Kind == targetRef.Kind && gvk.CanonicalGroup() == canonicalGroup
 	}) != nil
 
 	if !allowed {
@@ -1437,10 +1495,32 @@ var ValidateAuthorizationPolicy = RegisterValidateFunc("ValidateAuthorizationPol
 		var warnings Warning
 		selectorTypeValidation := validateOneOfSelectorType(in.GetSelector(), in.GetTargetRef(), in.GetTargetRefs())
 		workloadSelectorValidation := validateWorkloadSelector(in.GetSelector())
-		targetRefValidation := validatePolicyTargetReference(in.GetTargetRef())
-		targetRefsValidation := validatePolicyTargetReferences(in.GetTargetRefs())
+		var additionalTargetRefs []config.GroupVersionKind
+		if features.EnableGatewayAPIHTTPRouteAuth {
+			// HTTPRoute is only a valid targetRef when the feature is enabled.
+			additionalTargetRefs = append(additionalTargetRefs, gvk.HTTPRoute)
+		}
+		targetRefValidation := validatePolicyTargetReference(in.GetTargetRef(), additionalTargetRefs...)
+		targetRefsValidation := validatePolicyTargetReferences(in.GetTargetRefs(), additionalTargetRefs...)
 		errs = appendErrors(errs, selectorTypeValidation, workloadSelectorValidation, targetRefValidation, targetRefsValidation)
 		warnings = appendErrors(warnings, workloadSelectorValidation.Warning)
+
+		if features.EnableGatewayAPIHTTPRouteAuth && hasHTTPRouteTargetRef(in) {
+			switch in.GetAction() {
+			case security_beta.AuthorizationPolicy_ALLOW, security_beta.AuthorizationPolicy_DENY:
+				// Allowed
+			default:
+				errs = appendErrors(errs,
+					fmt.Errorf("Only ALLOW/DENY actions are supported for HTTPRoute targetRefs, got %s", in.GetAction().String()))
+			}
+			// An HTTPRoute targetRef scopes the policy to individual routes. Mixing it with another
+			// kind would also apply the policy workload-wide, silently widening an ALLOW beyond
+			// the targeted route.
+			if hasNonHTTPRouteTargetRef(in) {
+				errs = appendErrors(errs,
+					fmt.Errorf("an HTTPRoute targetRef must not be combined with targetRefs of other kinds"))
+			}
+		}
 
 		if in.Action == security_beta.AuthorizationPolicy_CUSTOM {
 			if in.Rules == nil {
@@ -1548,7 +1628,8 @@ var ValidateAuthorizationPolicy = RegisterValidateFunc("ValidateAuthorizationPol
 					if src.NotPrincipals != nil || src.Principals != nil || src.IpBlocks != nil ||
 						src.NotIpBlocks != nil || src.Namespaces != nil ||
 						src.NotNamespaces != nil || src.RemoteIpBlocks != nil || src.NotRemoteIpBlocks != nil ||
-						src.ServiceAccounts != nil || src.NotServiceAccounts != nil {
+						src.ServiceAccounts != nil || src.NotServiceAccounts != nil ||
+						src.TrustDomains != nil || src.NotTrustDomains != nil {
 						tcpRulesInFrom = true
 					}
 				}
@@ -1641,6 +1722,41 @@ var ValidateRequestAuthentication = RegisterValidateFunc("ValidateRequestAuthent
 		return errs.Unwrap()
 	})
 
+func isHTTPRouteTargetRef(ref *type_beta.PolicyTargetReference) bool {
+	if ref == nil {
+		return false
+	}
+	return ref.Kind == gvk.HTTPRoute.Kind &&
+		config.CanonicalGroup(ref.GetGroup()) == gvk.HTTPRoute.CanonicalGroup()
+}
+
+func hasNonHTTPRouteTargetRef(in *security_beta.AuthorizationPolicy) bool {
+	if ref := in.GetTargetRef(); ref != nil && !isHTTPRouteTargetRef(ref) {
+		return true
+	}
+	for _, ref := range in.GetTargetRefs() {
+		if !isHTTPRouteTargetRef(ref) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHTTPRouteTargetRef(in *security_beta.AuthorizationPolicy) bool {
+	targetRef := in.GetTargetRef()
+	if isHTTPRouteTargetRef(targetRef) {
+		return true
+	}
+
+	for _, ref := range in.GetTargetRefs() {
+		if isHTTPRouteTargetRef(ref) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // warnPrivateJwksKeys warns if inline Jwks contains private key material.
 // Envoy only needs public keys for token verification.
 func warnPrivateJwksKeys(v Validation, rule *security_beta.JWTRule) Validation {
@@ -1723,6 +1839,10 @@ func validateJwtRule(rule *security_beta.JWTRule) (errs error) {
 			errs = multierror.Append(errs, err)
 		}
 	}
+	if rule.OutputPayloadToMetadata != "" && !jwtPayloadMetadataKeyRegex.MatchString(rule.OutputPayloadToMetadata) {
+		errs = multierror.Append(errs, fmt.Errorf("outputPayloadToMetadata %q must be at most 64 characters and match %s",
+			rule.OutputPayloadToMetadata, jwtPayloadMetadataKeyRegex.String()))
+	}
 	if rule.Timeout != nil {
 		if err := agent.ValidateDuration(rule.Timeout); err != nil {
 			errs = multierror.Append(errs, err)
@@ -1730,6 +1850,8 @@ func validateJwtRule(rule *security_beta.JWTRule) (errs error) {
 	}
 	return errs
 }
+
+var jwtPayloadMetadataKeyRegex = regexp.MustCompile(`^[-_A-Za-z0-9]{1,64}$`)
 
 // ValidatePeerAuthentication checks that peer authentication spec is well-formed.
 var ValidatePeerAuthentication = RegisterValidateFunc("ValidatePeerAuthentication",
@@ -2406,7 +2528,7 @@ func validateGatewayNames(gatewayNames []string, gatewaySemantics bool) (errs Va
 					"using legacy gatewayName format %q; prefer the <namespace>/<name> format: %q", gatewayName, recommended)))
 			}
 			errs = AppendValidation(errs, agent.ValidateFQDN(gatewayName))
-			return errs
+			continue
 		}
 
 		if len(parts[0]) == 0 || len(parts[1]) == 0 {
@@ -2586,7 +2708,7 @@ func validateHTTPFaultInjectionAbort(abort *networking.HTTPFaultInjection_Abort)
 }
 
 func validateHTTPStatus(status int32) error {
-	if status < 200 || status > 600 {
+	if status < 200 || status > 599 {
 		return fmt.Errorf("HTTP status %d is not in range 200-599", status)
 	}
 	return nil
@@ -2658,40 +2780,6 @@ func validatePortSelector(selector *networking.PortSelector) (errs error) {
 	// port must be a number
 	number := int(selector.GetNumber())
 	errs = appendErrors(errs, agent.ValidatePort(number))
-	return errs
-}
-
-func validateHTTPRetry(retries *networking.HTTPRetry) (errs error) {
-	if retries == nil {
-		return errs
-	}
-
-	if retries.Attempts < 0 {
-		errs = multierror.Append(errs, errors.New("attempts cannot be negative"))
-	}
-
-	if retries.Attempts == 0 && (retries.PerTryTimeout != nil || retries.RetryOn != "" || retries.RetryRemoteLocalities != nil) {
-		errs = appendErrors(errs, errors.New("http retry policy configured when attempts are set to 0 (disabled)"))
-	}
-
-	if retries.PerTryTimeout != nil {
-		errs = appendErrors(errs, agent.ValidateDuration(retries.PerTryTimeout))
-	}
-	if retries.RetryOn != "" {
-		retryOnPolicies := strings.Split(retries.RetryOn, ",")
-		for _, policy := range retryOnPolicies {
-			// Try converting it to an integer to see if it's a valid HTTP status code.
-			i, _ := strconv.Atoi(policy)
-
-			if http.StatusText(i) == "" && !supportedRetryOnPolicies.Contains(policy) {
-				errs = appendErrors(errs, fmt.Errorf("%q is not a valid retryOn policy", policy))
-			}
-		}
-	}
-	if retries.Backoff != nil {
-		errs = appendErrors(errs, agent.ValidateDuration(retries.Backoff))
-	}
-
 	return errs
 }
 
@@ -2993,6 +3081,12 @@ var ValidateServiceEntry = RegisterValidateFunc("ValidateServiceEntry",
 		for _, address := range serviceEntry.Addresses {
 			cidrFound = cidrFound || strings.Contains(address, "/")
 			errs = AppendValidation(errs, agent.ValidateIPSubnet(address))
+			if isBroadAddress(address) {
+				errs = AppendValidation(errs, WrapWarning(fmt.Errorf(
+					"address %s is a catch-all or very broad CIDR; with resolution NONE it applies to all workloads "+
+						"matching exportTo and can bypass outboundTrafficPolicy REGISTRY_ONLY; "+
+						"consider a narrower CIDR and exportTo: [\".\"]", address)))
+			}
 		}
 
 		if cidrFound {
@@ -3605,4 +3699,21 @@ func validateTrafficExtensionMatch(selectors []*extensions.TrafficSelector) erro
 		}
 	}
 	return nil
+}
+
+// isBroadAddress returns true for catch-all addresses (0.0.0.0, ::) and for CIDRs that are very broad:
+// shorter than /8, or with an unspecified network (0.0.0.0/N), which the listener builder treats as match-all.
+func isBroadAddress(address string) bool {
+	if addr, err := netip.ParseAddr(address); err == nil {
+		return addr.Unmap().IsUnspecified()
+	}
+	prefix, err := netip.ParsePrefix(address)
+	if err != nil {
+		return false
+	}
+	if prefix.Bits() < 8 {
+		return true
+	}
+	addr := prefix.Masked().Addr().Unmap()
+	return addr.IsUnspecified() && prefix.Bits() < addr.BitLen()
 }

@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"testing"
 
+	envoycore "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+
 	"istio.io/api/label"
 	mesh "istio.io/api/mesh/v1alpha1"
 	networking "istio.io/api/networking/v1alpha3"
@@ -39,6 +41,368 @@ import (
 	"istio.io/istio/pkg/test/util/assert"
 	"istio.io/istio/pkg/util/sets"
 )
+
+func TestWorkloadSubscriberNeedsAddressPush(t *testing.T) {
+	test.SetForTest(t, &features.ScopedAddressPushes, true)
+	push := core.NewConfigGenTest(t, core.TestOptions{}).PushContext()
+	const addr = "Kubernetes//Pod/default/x"
+	for _, nodeType := range []model.NodeType{model.Router, model.SidecarProxy} {
+		for _, subscribed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/subscribed=%v", nodeType, subscribed), func(t *testing.T) {
+				proxy := &model.Proxy{
+					Type:             nodeType,
+					Metadata:         &model.NodeMetadata{},
+					WatchedResources: map[string]*model.WatchedResource{},
+				}
+				if subscribed {
+					proxy.NewWatchedResource(v3.WorkloadType, nil)
+				}
+				req := &model.PushRequest{
+					Push:             push,
+					AddressesUpdated: sets.New(addr),
+					ConfigsUpdated:   sets.New(model.ConfigKey{Kind: kind.Address, Name: addr}),
+				}
+				filtered, needsPush := DefaultProxyNeedsPush(proxy, req)
+				assert.Equal(t, needsPush, subscribed)
+				assert.Equal(t, len(filtered.ConfigsUpdated), 0)
+				assert.Equal(t, filtered.AddressesUpdated, sets.New(addr))
+				assert.Equal(t, req.ConfigsUpdated, sets.New(model.ConfigKey{Kind: kind.Address, Name: addr}))
+
+				req.AddressesUpdated = nil
+				_, needsPush = DefaultProxyNeedsPush(proxy, req)
+				assert.Equal(t, needsPush, false)
+			})
+		}
+	}
+}
+
+func TestGatewayScopeDependencies(t *testing.T) {
+	const gatewayNamespace = "gateway"
+	const serviceNamespace = "backend"
+	const rootNamespace = "root"
+	const serviceHost = "backend.example.com"
+	service := &model.Service{
+		Hostname: serviceHost,
+		Attributes: model.ServiceAttributes{
+			Namespace: serviceNamespace,
+			ExportTo:  sets.New(visibility.Public),
+		},
+	}
+	destinationRule := config.Config{
+		Meta: config.Meta{GroupVersionKind: gvk.DestinationRule, Name: "dr", Namespace: serviceNamespace},
+		Spec: &networking.DestinationRule{Host: serviceHost},
+	}
+	peerAuthentication := config.Config{
+		Meta: config.Meta{GroupVersionKind: gvk.PeerAuthentication, Name: "pa", Namespace: serviceNamespace},
+		Spec: &security.PeerAuthentication{},
+	}
+	old := core.NewConfigGenTest(t, core.TestOptions{
+		Services:   []*model.Service{service},
+		Configs:    []config.Config{destinationRule, peerAuthentication},
+		MeshConfig: &mesh.MeshConfig{RootNamespace: rootNamespace},
+	})
+	current := core.NewConfigGenTest(t, core.TestOptions{
+		Services:   []*model.Service{service},
+		MeshConfig: &mesh.MeshConfig{RootNamespace: rootNamespace},
+	})
+	proxy := &model.Proxy{Type: model.Router, ConfigNamespace: gatewayNamespace, Metadata: &model.NodeMetadata{}}
+	proxy.SetSidecarScope(old.PushContext())
+	proxy.SetSidecarScope(current.PushContext())
+
+	t.Run("removed dependencies", func(t *testing.T) {
+		for _, k := range []kind.Kind{kind.DestinationRule, kind.PeerAuthentication} {
+			name := "dr"
+			if k == kind.PeerAuthentication {
+				name = "pa"
+			}
+			key := model.ConfigKey{Kind: k, Name: name, Namespace: serviceNamespace}
+			assert.Equal(t, proxy.SidecarScope.DependsOnConfig(key, rootNamespace), false)
+			assert.Equal(t, proxy.PrevSidecarScope.DependsOnConfig(key, rootNamespace), true)
+			_, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+				Push: current.PushContext(), ConfigsUpdated: sets.New(key),
+			})
+			assert.Equal(t, needsPush, true)
+		}
+	})
+
+	t.Run("current dependencies", func(t *testing.T) {
+		proxy := &model.Proxy{Type: model.Router, ConfigNamespace: gatewayNamespace, Metadata: &model.NodeMetadata{}}
+		proxy.SetSidecarScope(old.PushContext())
+		for _, cfg := range []config.Config{destinationRule, peerAuthentication} {
+			_, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+				Push: old.PushContext(), ConfigsUpdated: sets.New(model.ConfigKey{
+					Kind: gvk.MustToKind(cfg.GroupVersionKind), Name: cfg.Name, Namespace: cfg.Namespace,
+				}),
+			})
+			assert.Equal(t, needsPush, true)
+		}
+	})
+
+	t.Run("service visibility", func(t *testing.T) {
+		// Without filtered gateway clusters, ServiceEntry updates follow the scope's dependencies like
+		// any other config: the visible service by hostname and namespace, not by hostname alone.
+		test.SetForTest(t, &features.FilterGatewayClusterConfig, false)
+		for _, tt := range []struct {
+			key  model.ConfigKey
+			want bool
+		}{
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: serviceHost, Namespace: serviceNamespace}, true},
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: serviceHost, Namespace: "unrelated"}, false},
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "other.example.com", Namespace: serviceNamespace}, false},
+		} {
+			filtered, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+				Push: current.PushContext(), ConfigsUpdated: sets.New(tt.key),
+			})
+			assert.Equal(t, needsPush, tt.want, tt.key.String())
+			assert.Equal(t, filtered.ConfigsUpdated.Contains(tt.key), tt.want, tt.key.String())
+		}
+	})
+
+	for _, k := range []kind.Kind{
+		kind.EnvoyFilter, kind.RequestAuthentication, kind.AuthorizationPolicy,
+		kind.Telemetry, kind.TrafficExtension, kind.WasmPlugin,
+	} {
+		for _, ns := range []string{rootNamespace, gatewayNamespace, "unrelated"} {
+			t.Run(k.String()+"/"+ns, func(t *testing.T) {
+				key := model.ConfigKey{Kind: k, Name: "policy", Namespace: ns}
+				req := &model.PushRequest{Push: current.PushContext(), ConfigsUpdated: sets.New(key)}
+				filtered, needsPush := DefaultProxyNeedsPush(proxy, req)
+				want := ns != "unrelated"
+				assert.Equal(t, needsPush, want)
+				assert.Equal(t, filtered.ConfigsUpdated.Contains(key), want)
+				assert.Equal(t, req.ConfigsUpdated.Contains(key), true)
+			})
+		}
+	}
+
+	for _, k := range []kind.Kind{kind.DestinationRule, kind.PeerAuthentication, kind.VirtualService, kind.Gateway} {
+		t.Run(k.String(), func(t *testing.T) {
+			_, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+				Push: current.PushContext(), ConfigsUpdated: sets.New(model.ConfigKey{
+					Kind: k, Name: "unrelated", Namespace: "unrelated",
+				}),
+			})
+			assert.Equal(t, needsPush, k == kind.Gateway)
+		})
+	}
+
+	t.Run("service update merged with unrelated filter", func(t *testing.T) {
+		serviceKey := model.ConfigKey{Kind: kind.ServiceEntry, Name: serviceHost, Namespace: serviceNamespace}
+		filterKey := model.ConfigKey{Kind: kind.EnvoyFilter, Name: "filter", Namespace: "unrelated"}
+		for _, forced := range []bool{false, true} {
+			req := &model.PushRequest{
+				Push: current.PushContext(), ConfigsUpdated: sets.New(serviceKey, filterKey), Forced: forced,
+			}
+			filtered, needsPush := DefaultProxyNeedsPush(proxy, req)
+			assert.Equal(t, needsPush, true)
+			assert.Equal(t, filtered.ConfigsUpdated.Contains(serviceKey), true)
+			assert.Equal(t, filtered.ConfigsUpdated.Contains(filterKey), forced)
+			assert.Equal(t, req.ConfigsUpdated.Contains(filterKey), true)
+		}
+	})
+}
+
+func TestGatewayVirtualServiceDependencies(t *testing.T) {
+	for _, change := range []string{"rebound", "deleted", "hidden"} {
+		t.Run(change, func(t *testing.T) {
+			route := config.Config{
+				Meta: config.Meta{GroupVersionKind: gvk.VirtualService, Name: "route", Namespace: "routes"},
+				Spec: &networking.VirtualService{Hosts: []string{"example.com"}, Gateways: []string{"gateways/a"}},
+			}
+			old := core.NewConfigGenTest(t, core.TestOptions{Configs: []config.Config{route}})
+			var updated []config.Config
+			if change != "deleted" {
+				route = route.DeepCopy()
+				if change == "rebound" {
+					route.Spec.(*networking.VirtualService).Gateways = []string{"gateways/b"}
+				} else {
+					route.Spec.(*networking.VirtualService).ExportTo = []string{"."}
+				}
+				updated = []config.Config{route}
+			}
+			current := core.NewConfigGenTest(t, core.TestOptions{Configs: updated})
+			key := model.ConfigKey{Kind: kind.VirtualService, Name: "route", Namespace: "routes"}
+			for _, gateway := range []string{"a", "b", "unrelated"} {
+				names := []string{"gateways/" + gateway}
+				proxy := &model.Proxy{
+					Type: model.Router, ConfigNamespace: "proxy", Metadata: &model.NodeMetadata{},
+					MergedGateway: &model.MergedGateway{GatewayNames: names, GatewayScopeKey: model.NewGatewayScopeKey(model.Router, "proxy", names)},
+				}
+				proxy.SetSidecarScope(old.PushContext())
+				proxy.SetSidecarScope(current.PushContext())
+				rootNamespace := current.PushContext().Mesh.RootNamespace
+				assert.Equal(t, proxy.SidecarScope.DependsOnConfig(key, rootNamespace), gateway == "b" && change == "rebound")
+				assert.Equal(t, proxy.PrevSidecarScope.DependsOnConfig(key, rootNamespace), gateway == "a")
+				filtered, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+					Push: current.PushContext(), ConfigsUpdated: sets.New(key),
+				})
+				want := gateway == "a" || (gateway == "b" && change == "rebound")
+				assert.Equal(t, needsPush, want)
+				assert.Equal(t, filtered.ConfigsUpdated.Contains(key), want)
+			}
+		})
+	}
+}
+
+func TestGatewaySidecarScopeReselection(t *testing.T) {
+	test.SetForTest(t, &features.ScopeGatewayToNamespace, false)
+	gateway := func(name string, ports ...uint32) config.Config {
+		servers := make([]*networking.Server, 0, len(ports))
+		for _, port := range ports {
+			servers = append(servers, &networking.Server{
+				Hosts: []string{"*"}, Port: &networking.Port{Number: port, Name: fmt.Sprint("http-", port), Protocol: "HTTP"},
+			})
+		}
+		return config.Config{
+			Meta: config.Meta{GroupVersionKind: gvk.Gateway, Name: name, Namespace: "gateways"},
+			Spec: &networking.Gateway{Selector: map[string]string{"app": "gateway"}, Servers: servers},
+		}
+	}
+	proxyTypes := []struct {
+		name   string
+		typ    model.NodeType
+		labels map[string]string
+	}{
+		{"router", model.Router, map[string]string{"app": "gateway"}},
+		{"east-west", model.Waypoint, map[string]string{
+			"app": "gateway", label.GatewayManaged.Name: constants.ManagedGatewayEastWestControllerLabel,
+		}},
+	}
+	cases := []struct {
+		name            string
+		gateways        []config.Config
+		wantNames       sets.Set[string]
+		wantReselection bool
+	}{
+		{"server count changed", []config.Config{gateway("a", 80, 81)}, sets.New("gateways/a"), false},
+		{"gateway added", []config.Config{gateway("a", 80), gateway("b", 80)}, sets.New("gateways/a", "gateways/b"), true},
+		{"gateway replaced", []config.Config{gateway("b", 80)}, sets.New("gateways/b"), true},
+		{"gateway removed", nil, sets.New[string](), true},
+	}
+	for _, pt := range proxyTypes {
+		for _, tt := range cases {
+			t.Run(pt.name+"/"+tt.name, func(t *testing.T) {
+				routes := []config.Config{
+					{
+						Meta: config.Meta{GroupVersionKind: gvk.VirtualService, Name: "a", Namespace: "routes"},
+						Spec: &networking.VirtualService{Hosts: []string{"a.example.com"}, Gateways: []string{"gateways/a"}},
+					},
+					{
+						Meta: config.Meta{GroupVersionKind: gvk.VirtualService, Name: "b", Namespace: "routes"},
+						Spec: &networking.VirtualService{Hosts: []string{"b.example.com"}, Gateways: []string{"gateways/b"}},
+					},
+				}
+				old := core.NewConfigGenTest(t, core.TestOptions{Configs: append([]config.Config{gateway("a", 80)}, routes...)})
+				proxy := &model.Proxy{
+					Type: pt.typ, ConfigNamespace: "proxy",
+					Metadata: &model.NodeMetadata{Labels: pt.labels}, XdsNode: &envoycore.Node{}, LastPushContext: old.PushContext(),
+				}
+				server := &DiscoveryServer{Env: old.Env()}
+				server.computeProxyState(proxy, nil)
+				oldScope := proxy.SidecarScope
+				rootNamespace := old.PushContext().Mesh.RootNamespace
+				assert.Equal(t, oldScope.DependsOnConfig(model.ConfigKey{Kind: kind.VirtualService, Name: "a", Namespace: "routes"}, rootNamespace), true)
+				assert.Equal(t, len(proxy.SidecarScope.GatewayVirtualServices("gateways/a")), 1)
+				current := core.NewConfigGenTest(t, core.TestOptions{Configs: append(tt.gateways, routes...)})
+				server.Env = current.Env()
+				server.computeProxyState(proxy, &model.PushRequest{
+					Push: current.PushContext(), ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Gateway, Name: "a", Namespace: "gateways"}),
+				})
+				assert.Equal(t, proxy.PrevMergedGateway.GatewayNames, []string{"gateways/a"})
+				gatewayNames := proxy.MergedGateway.GetGatewayNames()
+				assert.Equal(t, sets.New(gatewayNames...), tt.wantNames)
+				assert.Equal(t, proxy.SidecarScope != oldScope, tt.wantReselection)
+				for _, name := range []string{"a", "b"} {
+					bound := tt.wantNames.Contains("gateways/" + name)
+					assert.Equal(t, proxy.SidecarScope.DependsOnConfig(model.ConfigKey{Kind: kind.VirtualService, Name: name, Namespace: "routes"},
+						rootNamespace), bound)
+					// Generation reads gateway VirtualServices from the scope, which must follow the merged gateways.
+					virtualServices := proxy.SidecarScope.GatewayVirtualServices("gateways/" + name)
+					assert.Equal(t, len(virtualServices) == 1 && virtualServices[0].Name == name, bound)
+				}
+				key := model.ConfigKey{Kind: kind.VirtualService, Name: "a", Namespace: "routes"}
+				if tt.wantReselection {
+					assert.Equal(t, proxy.PrevSidecarScope == oldScope, true)
+					assert.Equal(t, proxy.PrevSidecarScope.DependsOnConfig(key, rootNamespace), true)
+				}
+				// Removing a gateway reselects the scope, but its previously imported VirtualServices
+				// must still be classified as dependencies through the previous scope.
+				assert.Equal(t, proxyDependentOnConfig(proxy, key, current.PushContext()), true)
+				filtered, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+					Push: current.PushContext(), ConfigsUpdated: sets.New(key),
+				})
+				assert.Equal(t, needsPush, true)
+				assert.Equal(t, filtered.ConfigsUpdated.Contains(key), true)
+				_, needsPush = DefaultProxyNeedsPush(proxy, &model.PushRequest{
+					Push: current.PushContext(), ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Gateway, Name: "a", Namespace: "gateways"}),
+				})
+				assert.Equal(t, needsPush, true)
+			})
+		}
+	}
+}
+
+func TestGatewaySidecarScopeFromNoGateways(t *testing.T) {
+	test.SetForTest(t, &features.ScopeGatewayToNamespace, false)
+	gateway := config.Config{
+		Meta: config.Meta{GroupVersionKind: gvk.Gateway, Name: "a", Namespace: "gateways"},
+		Spec: &networking.Gateway{Selector: map[string]string{"app": "gateway"}, Servers: []*networking.Server{{
+			Hosts: []string{"*"}, Port: &networking.Port{Number: 80, Name: "http", Protocol: "HTTP"},
+		}}},
+	}
+	route := config.Config{
+		Meta: config.Meta{GroupVersionKind: gvk.VirtualService, Name: "a", Namespace: "routes"},
+		Spec: &networking.VirtualService{Hosts: []string{"a.example.com"}, Gateways: []string{"gateways/a"}},
+	}
+	key := model.ConfigKey{Kind: kind.VirtualService, Name: "a", Namespace: "routes"}
+	for _, pt := range []struct {
+		name   string
+		typ    model.NodeType
+		labels map[string]string
+	}{
+		{"router", model.Router, map[string]string{"app": "gateway"}},
+		{"east-west", model.Waypoint, map[string]string{
+			"app": "gateway", label.GatewayManaged.Name: constants.ManagedGatewayEastWestControllerLabel,
+		}},
+	} {
+		t.Run(pt.name, func(t *testing.T) {
+			// The proxy connects before any Gateway selects it, so it has no merged gateway and
+			// sits on the namespace scope, which neither depends on nor serves gateway routes.
+			old := core.NewConfigGenTest(t, core.TestOptions{Configs: []config.Config{route}})
+			proxy := &model.Proxy{
+				Type: pt.typ, ConfigNamespace: "proxy",
+				Metadata: &model.NodeMetadata{Labels: pt.labels}, XdsNode: &envoycore.Node{}, LastPushContext: old.PushContext(),
+			}
+			server := &DiscoveryServer{Env: old.Env()}
+			server.computeProxyState(proxy, nil)
+			assert.Equal(t, proxy.MergedGateway == nil, true)
+			baseScope := proxy.SidecarScope
+			assert.Equal(t, baseScope.DependsOnConfig(key, old.PushContext().Mesh.RootNamespace), false)
+			assert.Equal(t, len(proxy.SidecarScope.GatewayVirtualServices("gateways/a")), 0)
+			_, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{Push: old.PushContext(), ConfigsUpdated: sets.New(key)})
+			assert.Equal(t, needsPush, pt.typ != model.Router)
+
+			// Creating the Gateway moves the proxy from no gateways to {a}. That alone must reselect
+			// the scope, or generation would read an empty gateway VirtualService list.
+			current := core.NewConfigGenTest(t, core.TestOptions{Configs: []config.Config{gateway, route}})
+			server.Env = current.Env()
+			server.computeProxyState(proxy, &model.PushRequest{
+				Push: current.PushContext(), ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Gateway, Name: "a", Namespace: "gateways"}),
+			})
+			assert.Equal(t, proxy.MergedGateway.GetGatewayNames(), []string{"gateways/a"})
+			assert.Equal(t, len(proxy.PrevMergedGateway.GetGatewayNames()), 0)
+			assert.Equal(t, proxy.SidecarScope != baseScope, true)
+			assert.Equal(t, proxy.PrevSidecarScope == baseScope, true)
+			assert.Equal(t, proxy.SidecarScope.DependsOnConfig(key, current.PushContext().Mesh.RootNamespace), true)
+			virtualServices := proxy.SidecarScope.GatewayVirtualServices("gateways/a")
+			assert.Equal(t, len(virtualServices), 1)
+			assert.Equal(t, virtualServices[0].Name, "a")
+			assert.Equal(t, proxyDependentOnConfig(proxy, key, current.PushContext()), true)
+			_, needsPush = DefaultProxyNeedsPush(proxy, &model.PushRequest{Push: current.PushContext(), ConfigsUpdated: sets.New(key)})
+			assert.Equal(t, needsPush, true)
+		})
+	}
+}
 
 func TestProxyNeedsPush(t *testing.T) {
 	const (
@@ -223,7 +587,8 @@ func TestProxyNeedsPush(t *testing.T) {
 		kind.EnvoyFilter, kind.AuthorizationPolicy, kind.RequestAuthentication, kind.WasmPlugin, kind.TrafficExtension,
 	}
 	for _, k := range sidecarNamespaceScopeTypes {
-		cases = append(cases,
+		cases = append(
+			cases,
 			Case{
 				name:        fmt.Sprintf("%s config for sidecar in same namespace", k.String()),
 				proxy:       sidecar,
@@ -322,7 +687,8 @@ func TestProxyNeedsPush(t *testing.T) {
 	})
 	gateway.SetSidecarScope(cg.PushContext())
 
-	cases = append(cases,
+	cases = append(
+		cases,
 		Case{
 			name:        "service with public visibility for gateway",
 			proxy:       gateway,
@@ -463,10 +829,10 @@ func TestProxyNeedsPush(t *testing.T) {
 		},
 	})
 
+	mergedGatewayNames := []string{nsName + "/" + generalName}
 	gateway.MergedGateway = &model.MergedGateway{
-		GatewayNameForServer: map[*networking.Server]string{
-			{}: nsName + "/" + generalName,
-		},
+		GatewayNames:    mergedGatewayNames,
+		GatewayScopeKey: model.NewGatewayScopeKey(gateway.Type, gateway.ConfigNamespace, mergedGatewayNames),
 	}
 	gateway.SetSidecarScope(cg.PushContext())
 
@@ -670,6 +1036,58 @@ func TestProxyNeedsPushServiceTargets(t *testing.T) {
 	}
 }
 
+func TestCanSendPartialFullPushesIgnoresSkippedConfigs(t *testing.T) {
+	endpoint := model.ConfigKey{Kind: kind.Endpoints, Name: "service.example"}
+	for skippedKind := range skippedEdsConfigs {
+		if skippedKind == kind.Address {
+			continue
+		}
+		t.Run(skippedKind.String(), func(t *testing.T) {
+			assert.Equal(t, canSendPartialFullPushes(&model.PushRequest{
+				ConfigsUpdated: sets.New(
+					endpoint,
+					model.ConfigKey{Kind: skippedKind, Name: "unrelated"},
+				),
+			}), true)
+		})
+	}
+}
+
+func TestCanSendPartialFullPushesConservativeFallbacks(t *testing.T) {
+	endpoint := model.ConfigKey{Kind: kind.Endpoints, Name: "service.example"}
+	tests := []struct {
+		name string
+		req  *model.PushRequest
+	}{
+		{
+			name: "Address",
+			req: &model.PushRequest{ConfigsUpdated: sets.New(
+				endpoint,
+				model.ConfigKey{Kind: kind.Address, Name: "address"},
+			)},
+		},
+		{
+			name: "unclassified kind",
+			req: &model.PushRequest{ConfigsUpdated: sets.New(
+				endpoint,
+				model.ConfigKey{Kind: kind.Kind(255), Name: "unknown"},
+			)},
+		},
+		{
+			name: "root PeerAuthentication",
+			req: &model.PushRequest{
+				ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.PeerAuthentication, Name: "default", Namespace: "istio-system"}),
+				Push:           &model.PushContext{Mesh: &mesh.MeshConfig{RootNamespace: "istio-system"}},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, canSendPartialFullPushes(tt.req), false)
+		})
+	}
+}
+
 func TestCheckConnectionIdentity(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -818,4 +1236,258 @@ func TestWaypointNeedsPush(t *testing.T) {
 		test.SetForTest(t, &features.ScopedAddressPushes, false)
 		assert.Equal(t, waypointNeedsPush(addressUpdate(), waypoint), true)
 	})
+}
+
+// A Sidecar can import a hostname from different namespaces on different egress listeners. Only one service per
+// hostname is kept for CDS, but listeners and the name table still use the others, so updates to them must push.
+func TestShadowedServiceNeedsPush(t *testing.T) {
+	cg := core.NewConfigGenTest(t, core.TestOptions{ConfigString: `
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: se
+  namespace: a
+spec:
+  hosts: [h.com]
+  addresses: [240.0.0.1]
+  ports: [{number: 8080, name: http, protocol: HTTP}]
+  resolution: STATIC
+  endpoints: [{address: 1.1.1.1}]
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: se
+  namespace: b
+spec:
+  hosts: [h.com]
+  addresses: [240.0.0.2]
+  ports: [{number: 9090, name: http, protocol: HTTP}]
+  resolution: STATIC
+  endpoints: [{address: 2.2.2.2}]
+---
+apiVersion: networking.istio.io/v1
+kind: Sidecar
+metadata:
+  name: sidecar
+  namespace: default
+spec:
+  egress:
+  - port: {number: 8080, protocol: HTTP, name: http}
+    hosts: [a/h.com]
+  - port: {number: 9090, protocol: HTTP, name: http}
+    hosts: [b/h.com]
+`})
+	nt := cg.ConfigGen.BuildNameTable(cg.SetupProxy(nil), cg.PushContext())
+	assert.Equal(t, nt.Table["h.com"].GetIps(), []string{"240.0.0.1", "240.0.0.2"})
+
+	for _, nds := range []bool{false, true} {
+		proxy := cg.SetupProxy(&model.Proxy{WatchedResources: map[string]*model.WatchedResource{}})
+		if nds {
+			proxy.NewWatchedResource(v3.NameTableType, nil)
+		}
+		for _, tt := range []struct {
+			key  model.ConfigKey
+			want bool
+		}{
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "h.com", Namespace: "a"}, true},
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "h.com", Namespace: "b"}, true},
+			// Only NDS uses DNSName.
+			{model.ConfigKey{Kind: kind.DNSName, Name: "h.com", Namespace: "b"}, nds},
+			// EDS only uses the merged service, from namespace a.
+			{model.ConfigKey{Kind: kind.Endpoints, Name: "h.com", Namespace: "b"}, false},
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "h.com", Namespace: "unrelated"}, false},
+			{model.ConfigKey{Kind: kind.DNSName, Name: "h.com", Namespace: "unrelated"}, false},
+		} {
+			_, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+				Push: cg.PushContext(), ConfigsUpdated: sets.New(tt.key),
+			})
+			assert.Equal(t, needsPush, tt.want, fmt.Sprintf("nds=%v %v", nds, tt.key))
+		}
+	}
+}
+
+// Gateway routes use the service in the VirtualService's namespace, so they depend on same-hostname services that
+// are shadowed by the merged one even without an NDS watch.
+func TestShadowedServiceNeedsPushGatewayRoute(t *testing.T) {
+	setup := func(bPort int) (*core.ConfigGenTest, *model.Proxy) {
+		cg := core.NewConfigGenTest(t, core.TestOptions{ConfigString: fmt.Sprintf(`
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: gw
+  namespace: gw
+spec:
+  selector: {istio: ingressgateway}
+  servers: [{port: {number: 80, name: http, protocol: HTTP}, hosts: ["*/*"]}]
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: vs
+  namespace: b
+spec:
+  hosts: [vs.com]
+  gateways: [gw/gw]
+  http: [{route: [{destination: {host: h.com}}]}]
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: se
+  namespace: a
+spec:
+  hosts: [h.com]
+  ports: [{number: 8080, name: http, protocol: HTTP}, {number: 9090, name: http2, protocol: HTTP}]
+  resolution: DNS
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: se
+  namespace: b
+spec:
+  hosts: [h.com]
+  ports: [{number: %d, name: http, protocol: HTTP}]
+  resolution: DNS
+`, bPort)})
+		proxy := cg.SetupProxy(&model.Proxy{
+			Type:             model.Router,
+			ConfigNamespace:  "gw",
+			Labels:           map[string]string{"istio": "ingressgateway"},
+			Metadata:         &model.NodeMetadata{Labels: map[string]string{"istio": "ingressgateway"}},
+			WatchedResources: map[string]*model.WatchedResource{},
+		})
+		assert.Equal(t, proxy.SidecarScope.GetService("h.com").Attributes.Namespace, "a")
+		return cg, proxy
+	}
+	routeCluster := func(cg *core.ConfigGenTest, proxy *model.Proxy) string {
+		for _, rc := range cg.Routes(proxy) {
+			for _, vh := range rc.GetVirtualHosts() {
+				for _, r := range vh.GetRoutes() {
+					if c := r.GetRoute().GetCluster(); c != "" {
+						return c
+					}
+				}
+			}
+		}
+		return ""
+	}
+
+	for port, want := range map[int]string{8080: "outbound|8080||h.com", 9090: "outbound|9090||h.com"} {
+		cg, proxy := setup(port)
+		assert.Equal(t, routeCluster(cg, proxy), want)
+		_, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+			Push: cg.PushContext(), ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.ServiceEntry, Name: "h.com", Namespace: "b"}),
+		})
+		assert.Equal(t, needsPush, true)
+	}
+}
+
+// A gateway name table uses every service exported to its namespace. DNSName updates only push gateways with an
+// NDS watch.
+func TestShadowedServiceNeedsPushGatewayNameTable(t *testing.T) {
+	cg := core.NewConfigGenTest(t, core.TestOptions{ConfigString: `
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: se
+  namespace: a
+spec:
+  hosts: [h.com]
+  addresses: [240.0.0.1]
+  ports: [{number: 8080, name: http, protocol: HTTP}]
+  resolution: STATIC
+  endpoints: [{address: 1.1.1.1}]
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: se
+  namespace: b
+spec:
+  hosts: [h.com]
+  addresses: [240.0.0.2]
+  ports: [{number: 8080, name: http, protocol: HTTP}]
+  resolution: STATIC
+  endpoints: [{address: 2.2.2.2}]
+`})
+	for _, nds := range []bool{false, true} {
+		proxy := cg.SetupProxy(&model.Proxy{Type: model.Router, WatchedResources: map[string]*model.WatchedResource{}})
+		if nds {
+			proxy.NewWatchedResource(v3.NameTableType, nil)
+		}
+		for _, tt := range []struct {
+			key  model.ConfigKey
+			want bool
+		}{
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "h.com", Namespace: "a"}, true},
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "h.com", Namespace: "b"}, true},
+			{model.ConfigKey{Kind: kind.DNSName, Name: "h.com", Namespace: "a"}, nds},
+			{model.ConfigKey{Kind: kind.DNSName, Name: "h.com", Namespace: "b"}, nds},
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "h.com", Namespace: "unrelated"}, false},
+		} {
+			_, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+				Push: cg.PushContext(), ConfigsUpdated: sets.New(tt.key),
+			})
+			assert.Equal(t, needsPush, tt.want, fmt.Sprintf("nds=%v %v", nds, tt.key))
+		}
+	}
+}
+
+// A ServiceEntry or DNSName key that matches neither scope is requeued as DNSName, which only NDS pushes, for a
+// hostname the proxy has a Delta NDS resource for. Neither scope has renamed.com, as when its delete lands a push after
+// the add of the new host.
+func TestStaleNameTableNeedsPush(t *testing.T) {
+	cg := core.NewConfigGenTest(t, core.TestOptions{ConfigString: `
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: se
+  namespace: a
+spec:
+  hosts: [h.com]
+  addresses: [240.0.0.1]
+  ports: [{number: 80, name: http, protocol: HTTP}]
+  resolution: STATIC
+  endpoints: [{address: 1.1.1.1}]
+`})
+	for _, sent := range []bool{false, true} {
+		proxy := cg.SetupProxy(&model.Proxy{WatchedResources: map[string]*model.WatchedResource{}})
+		proxy.PrevSidecarScope = proxy.SidecarScope
+		var names []string
+		if sent {
+			names = []string{"h.com", "renamed.com"}
+		}
+		proxy.NewWatchedResource(v3.NameTableType, names)
+		for _, tt := range []struct {
+			key   model.ConfigKey
+			stale bool
+		}{
+			// The old host of a renamed ServiceEntry, no longer in either scope.
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "renamed.com", Namespace: "a"}, true},
+			{model.ConfigKey{Kind: kind.DNSName, Name: "renamed.com", Namespace: "a"}, true},
+			// The removed address of a hostname shared across namespaces.
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "h.com", Namespace: "b"}, true},
+			// Routine endpoint churn is not affected.
+			{model.ConfigKey{Kind: kind.Endpoints, Name: "h.com", Namespace: "b"}, false},
+			{model.ConfigKey{Kind: kind.ServiceEntry, Name: "unknown.com", Namespace: "a"}, false},
+			// Other kinds are not keyed by hostname.
+			{model.ConfigKey{Kind: kind.DestinationRule, Name: "renamed.com", Namespace: "a"}, false},
+		} {
+			msg := fmt.Sprintf("sent=%v %v", sent, tt.key)
+			req, needsPush := DefaultProxyNeedsPush(proxy, &model.PushRequest{
+				Push: cg.PushContext(), ConfigsUpdated: sets.New(tt.key),
+			})
+			assert.Equal(t, needsPush, sent && tt.stale, msg)
+			if needsPush {
+				want := model.ConfigKey{Kind: kind.DNSName, Name: tt.key.Name, Namespace: tt.key.Namespace}
+				assert.Equal(t, req.ConfigsUpdated, sets.New(want), msg)
+			}
+		}
+		// A key the scope depends on is kept, so every xDS type is pushed.
+		inScope := model.ConfigKey{Kind: kind.ServiceEntry, Name: "h.com", Namespace: "a"}
+		req, _ := DefaultProxyNeedsPush(proxy, &model.PushRequest{Push: cg.PushContext(), ConfigsUpdated: sets.New(inScope)})
+		assert.Equal(t, req.ConfigsUpdated, sets.New(inScope), fmt.Sprintf("sent=%v", sent))
+	}
 }

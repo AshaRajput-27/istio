@@ -356,6 +356,53 @@ func TestInformerExistingPodNotAddedIfNoIPInAnyStatusField(t *testing.T) {
 	fs.AssertExpectations(t)
 }
 
+func TestInformerExistingHostNetworkPodNotAddedWhenNsLabeled(t *testing.T) {
+	setupLogging()
+	NodeName = "testnode"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Host network pods have no netns of their own to capture, so they must never be
+	// enrolled, even in an ambient-labeled namespace. Note the pod has a valid IP:
+	// hostNetwork is the only thing keeping it out of the mesh.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test",
+			Namespace: "test",
+		},
+		Spec: corev1.PodSpec{
+			NodeName:    NodeName,
+			HostNetwork: true,
+		},
+		Status: corev1.PodStatus{
+			PodIP: "11.1.1.12",
+		},
+	}
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test"}}
+
+	client := kube.NewFakeClient(ns, pod)
+
+	fs := &fakeServer{}
+
+	_, mt := populateClientAndWaitForInformer(ctx, t, client, fs, 2, 1)
+
+	// label the namespace
+	labelsPatch := []byte(fmt.Sprintf(`{"metadata":{"labels":{"%s":"%s"}}}`,
+		label.IoIstioDataplaneMode.Name, constants.DataplaneModeAmbient))
+	_, err := client.Kube().CoreV1().Namespaces().Patch(ctx, ns.Name,
+		types.MergePatchType, labelsPatch, metav1.PatchOptions{})
+	assert.NoError(t, err)
+
+	// wait for all update events to settle
+	// total 3: 1. init ns reconcile 2. ns label reconcile 3. pod reconcile
+	mt.Assert(EventTotals.Name(), map[string]string{"type": "update"}, monitortest.Exactly(3))
+
+	assertPodNotAnnotated(t, client, pod)
+
+	// Assert no dataplane calls (e.g. AddPodToMesh) were made
+	fs.AssertExpectations(t)
+}
+
 func TestInformerExistingPodRemovedWhenNsUnlabeled(t *testing.T) {
 	setupLogging()
 	NodeName = "testnode"
@@ -986,6 +1033,48 @@ func TestInformerAmbientEnabledReturnsNoPodIfNotEnabled(t *testing.T) {
 	assert.Equal(t, disabledPod, nil)
 }
 
+func TestInformerAmbientEnabledReturnsNoPodIfHostNetwork(t *testing.T) {
+	setupLogging()
+	NodeName = "testnode"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// GetPodIfAmbientEnabled feeds the CNI-event enrollment path, whose netns
+	// resolution can fall back to guessing via /proc scans. Host network pods must be
+	// rejected here so that fallback is never entered for them.
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test",
+			Namespace: "test",
+			UID:       "1234",
+		},
+		Spec: corev1.PodSpec{
+			NodeName:    NodeName,
+			HostNetwork: true,
+		},
+		Status: corev1.PodStatus{
+			PodIP: "11.1.1.12",
+		},
+	}
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "test",
+			Labels: map[string]string{label.IoIstioDataplaneMode.Name: constants.DataplaneModeAmbient},
+		},
+	}
+
+	client := kube.NewFakeClient(ns, pod)
+	fs := &fakeServer{}
+
+	handlers, _ := populateClientAndWaitForInformer(ctx, t, client, fs, 2, 1)
+
+	hostNetworkPod, err := handlers.GetPodIfAmbientEnabled(pod.Name, ns.Name)
+
+	assert.NoError(t, err)
+	assert.Equal(t, hostNetworkPod, nil)
+}
+
 func TestInformerAmbientEnabledReturnsErrorIfBogusNS(t *testing.T) {
 	setupLogging()
 	NodeName = "testnode"
@@ -1281,6 +1370,7 @@ func TestInformerEnrolledPodProbeIPSetReassertedWhenIPReappears(t *testing.T) {
 	client := kube.NewFakeClient(ns, pod)
 	fs := &fakeServer{}
 	fs.On("SyncHostProbeIPSet", mock.IsType(pod), util.GetPodIPsIfPresent(pod)).Once().Return(nil)
+	fs.On("ReconcileEnrollment", mock.Anything, mock.IsType([]*corev1.Pod{})).Once().Return(nil)
 
 	handlers := setupHandlersWithFakeDataplane(ctx, client, fs)
 
@@ -1296,6 +1386,107 @@ func TestInformerEnrolledPodProbeIPSetReassertedWhenIPReappears(t *testing.T) {
 		New:   pod,
 	}))
 
+	fs.AssertExpectations(t)
+}
+
+// A new pod IP on an already-enrolled pod is the observable side of a replaced sandbox: the
+// pod keeps its UID, so the enrollment annotation still says "enrolled" while the network
+// namespace it was enrolled in is gone. The informer must ask the dataplane to re-check that
+// pod's namespace, not just re-assert its ipset entry.
+func TestInformerEnrolledPodEnrollmentReconciledWhenIPChanges(t *testing.T) {
+	setupLogging()
+	NodeName = "testnode"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "test",
+			Namespace:   "test",
+			Annotations: map[string]string{annotation.AmbientRedirection.Name: constants.AmbientRedirectionEnabled},
+		},
+		Spec:   corev1.PodSpec{NodeName: NodeName},
+		Status: corev1.PodStatus{PodIP: "11.1.1.12"},
+	}
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "test",
+			Labels: map[string]string{label.IoIstioDataplaneMode.Name: constants.DataplaneModeAmbient},
+		},
+	}
+
+	client := kube.NewFakeClient(ns, pod)
+	fs := &fakeServer{}
+	fs.On("SyncHostProbeIPSet", mock.IsType(pod), util.GetPodIPsIfPresent(pod)).Once().Return(nil)
+	fs.On("ReconcileEnrollment", mock.Anything, mock.IsType([]*corev1.Pod{})).Once().Return(nil)
+
+	handlers := setupHandlersWithFakeDataplane(ctx, client, fs)
+
+	// The sandbox was rebuilt under the same pod: same UID, same annotation, new IP.
+	rebuiltOldPod := pod.DeepCopy()
+	rebuiltOldPod.Status.PodIP = "11.1.1.11"
+
+	assert.NoError(t, handlers.reconcile(controllers.Event{
+		Event: controllers.EventUpdate,
+		Old:   rebuiltOldPod,
+		New:   pod,
+	}))
+
+	fs.AssertExpectations(t)
+}
+
+// The periodic enrollment check covers every enrolled pod on the node that should stay enrolled:
+// a pod opted out of the mesh may still carry the annotation right after its removal. A failed
+// check is left to the next one rather than retried by the queue.
+func TestInformerEnrollmentCheckReconcilesEnrolledPods(t *testing.T) {
+	setupLogging()
+	NodeName = "testnode"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	enrolled := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "enrolled",
+			Namespace:   "test",
+			Annotations: map[string]string{annotation.AmbientRedirection.Name: constants.AmbientRedirectionEnabled},
+		},
+		Spec:   corev1.PodSpec{NodeName: NodeName},
+		Status: corev1.PodStatus{PodIP: "11.1.1.12"},
+	}
+	notEnrolled := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "not-enrolled",
+			Namespace: "test",
+		},
+		Spec:   corev1.PodSpec{NodeName: NodeName},
+		Status: corev1.PodStatus{PodIP: "11.1.1.13"},
+	}
+	optedOut := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "opted-out",
+			Namespace:   "test",
+			Labels:      map[string]string{label.IoIstioDataplaneMode.Name: constants.DataplaneModeNone},
+			Annotations: map[string]string{annotation.AmbientRedirection.Name: constants.AmbientRedirectionEnabled},
+		},
+		Spec:   corev1.PodSpec{NodeName: NodeName},
+		Status: corev1.PodStatus{PodIP: "11.1.1.14"},
+	}
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "test",
+			Labels: map[string]string{label.IoIstioDataplaneMode.Name: constants.DataplaneModeAmbient},
+		},
+	}
+
+	client := kube.NewFakeClient(ns, enrolled, notEnrolled, optedOut)
+	fs := &fakeServer{}
+	fs.On("ReconcileEnrollment", mock.Anything, mock.MatchedBy(func(pods []*corev1.Pod) bool {
+		return len(pods) == 1 && pods[0].Name == enrolled.Name
+	})).Once().Return(errors.New("ztunnel not connected"))
+
+	handlers := setupHandlersWithFakeDataplane(ctx, client, fs)
+
+	assert.NoError(t, handlers.reconcile(enrollmentCheck{}))
 	fs.AssertExpectations(t)
 }
 
@@ -1506,6 +1697,53 @@ func TestInformerPodDeleteInExcludedNsHandledIfEnrolled(t *testing.T) {
 	).Once().Return(nil)
 
 	handlers, mt := populateClientAndWaitForInformerWithExcludes(ctx, t, client, fs, 1, 0, []string{"excluded-ns"})
+
+	fakeEvent := controllers.Event{
+		Event: controllers.EventDelete,
+		Old:   fakePod,
+		New:   nil,
+	}
+	handlers.reconcile(fakeEvent)
+
+	mt.Assert(EventTotals.Name(), map[string]string{"type": "delete"}, monitortest.Exactly(1))
+
+	fs.AssertExpectations(t)
+}
+
+func TestInformerPodDeleteHandledIfNamespaceGone(t *testing.T) {
+	setupLogging()
+	NodeName = "testnode"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Enrolled pod deleted together with its namespace, so the namespace is no longer in the cache
+	fakePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test",
+			Namespace: "gone-ns",
+			Annotations: map[string]string{
+				annotation.AmbientRedirection.Name: constants.AmbientRedirectionEnabled,
+			},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: NodeName,
+		},
+		Status: corev1.PodStatus{
+			PodIP: "11.1.1.12",
+		},
+	}
+
+	client := kube.NewFakeClient()
+
+	fs := &fakeServer{}
+
+	fs.On("RemovePodFromMesh",
+		ctx,
+		mock.Anything,
+		true,
+	).Once().Return(nil)
+
+	handlers, mt := populateClientAndWaitForInformer(ctx, t, client, fs, 0, 0)
 
 	fakeEvent := controllers.Event{
 		Event: controllers.EventDelete,

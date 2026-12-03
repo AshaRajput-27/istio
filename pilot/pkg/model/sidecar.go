@@ -47,6 +47,7 @@ var (
 	sidecarScopedKnownConfigTypes = sets.New(
 		kind.Endpoints,
 		kind.ServiceEntry,
+		kind.DNSName,
 		kind.VirtualService,
 		kind.DestinationRule,
 		kind.Sidecar,
@@ -171,9 +172,14 @@ type SidecarScope struct {
 	// services/virtual services in that listener.
 	EgressListeners []*IstioEgressListenerWrapper
 
-	// Union of services imported across all egress listeners for use by CDS code.
+	// Union of services imported across all egress listeners, plus VirtualService destinations they don't
+	// import, for use by CDS calculation. servicesByHostname holds the merged service per hostname of this union.
 	services           []*Service
 	servicesByHostname map[host.Name]*Service
+	// Services selected by egress listeners, per hostname, in listener order. Only set for hostnames with selected
+	// services other than servicesByHostname[h]. A nil value marks a hostname that only comes from a VirtualService.
+	// Nil if not collected.
+	shadowedServicesByHostname map[host.Name][]*Service
 
 	// Destination rules imported across all egress listeners. This
 	// contains the computed set based on public/private destination rules
@@ -195,10 +201,17 @@ type SidecarScope struct {
 	// be forwarded.
 	OutboundTrafficPolicy *networking.OutboundTrafficPolicy
 
-	// Set of known configs this sidecar depends on.
+	// Set of known configs this sidecar depends on. Service and DestinationRule dependencies are
+	// answered from servicesByHostname and destinationRulesByNames instead.
 	// This field will be used to determine the config/resource scope
 	// which means which config changes will affect the proxies within this scope.
 	configDependencies sets.Set[ConfigHash]
+
+	// VirtualServices bound to each gateway selected by this scope. Gateway names are namespace/name.
+	gatewayVirtualServices map[string][]*config.Config
+	// The VirtualServices above as dependencies. Kept separate from configDependencies, which
+	// gateway scopes share with their namespace scope.
+	gatewayConfigDependencies sets.Set[ConfigHash]
 
 	// Function that will initialize the sidecar scope. This is used to
 	// defer the initialization of the sidecar scope until the first time
@@ -218,9 +231,10 @@ func (sc *SidecarScope) MarshalJSON() ([]byte, error) {
 		"egressListenerServices": slices.Map(sc.EgressListeners, func(e *IstioEgressListenerWrapper) []*Service {
 			return e.services
 		}),
-		"servicesByHostname": sc.servicesByHostname,
-		"sidecar":            sc.Sidecar,
-		"destinationRules":   sc.destinationRules,
+		"servicesByHostname":     sc.servicesByHostname,
+		"sidecar":                sc.Sidecar,
+		"destinationRules":       sc.destinationRules,
+		"gatewayVirtualServices": sc.gatewayVirtualServices,
 	}, "", "  ")
 }
 
@@ -262,11 +276,17 @@ type IstioEgressListenerWrapper struct {
 	// An index of hostname to the namespaced name of the VirtualService containing the most
 	// specific host match.
 	mostSpecificWildcardVsIndex map[host.Name]types.NamespacedName
+
+	// configDependencies is the set of VirtualService dependency hashes for just this listener,
+	// mirroring SidecarScope.configDependencies but scoped per listener. It lets a config update be
+	// checked against this listener's imports via an O(1) hash lookup per update instead of
+	// scanning the (potentially large) virtualServices list on every push.
+	configDependencies sets.Set[ConfigHash]
 }
 
 const defaultSidecar = "default-sidecar"
 
-// DefaultSidecarScopeForGateway builds a SidecarScope contains services and destinationRules for a given gateway/waypoint.
+// DefaultSidecarScopeForGateway builds a SidecarScope containing services and destination rules for a gateway.
 func DefaultSidecarScopeForGateway(ps *PushContext, configNamespace string) *SidecarScope {
 	services := ps.servicesExportedToNamespace(configNamespace)
 	out := &SidecarScope{
@@ -279,19 +299,57 @@ func DefaultSidecarScopeForGateway(ps *PushContext, configNamespace string) *Sid
 	}
 
 	servicesAdded := make(map[host.Name]sidecarServiceIndex)
+	// The gateway name table uses every exported service, so they act as its egress listener services.
+	out.shadowedServicesByHostname = make(map[host.Name][]*Service)
 	for _, s := range services {
+		prev, found := servicesAdded[s.Hostname]
 		out.appendSidecarServices(servicesAdded, s)
+		if shadowed, f := out.shadowedServicesByHostname[s.Hostname]; f {
+			out.shadowedServicesByHostname[s.Hostname] = appendEgressService(shadowed, s)
+		} else if found && !sameEgressService(prev.svc, s) {
+			out.shadowedServicesByHostname[s.Hostname] = []*Service{prev.svc, s}
+		}
 	}
 	out.selectDestinationRules(ps, configNamespace)
 
 	out.selectAuthnPolicies(ps, configNamespace)
 
-	// waypoint need to get vses from the egress listener
-	defaultEgressListener := &IstioEgressListenerWrapper{
-		virtualServices: ps.VirtualServicesForGateway(configNamespace, constants.IstioMeshGateway),
-	}
-	out.EgressListeners = []*IstioEgressListenerWrapper{defaultEgressListener}
 	out.initFunc = func() {}
+
+	return out
+}
+
+// gatewaySidecarScope extends the initialized namespace scope of a router or ambient east-west gateway
+// with the VirtualServices bound to its gateway set. The common indexes, including the mesh egress
+// listener of a waypoint base, are immutable and shared with the namespace scope.
+func gatewaySidecarScope(ps *PushContext, base *SidecarScope, gateways []string) *SidecarScope {
+	out := *base
+	out.Version = ps.PushVersion
+	out.gatewayVirtualServices = make(map[string][]*config.Config, len(gateways))
+	for _, gateway := range gateways {
+		virtualServices := ps.virtualServicesForGateway(base.Namespace, gateway)
+		out.gatewayVirtualServices[gateway] = virtualServices
+		if out.gatewayConfigDependencies == nil {
+			out.gatewayConfigDependencies = sets.NewWithLength[ConfigHash](len(virtualServices))
+		}
+		for _, vs := range virtualServices {
+			out.gatewayConfigDependencies.Insert(ConfigKey{
+				Kind: kind.VirtualService, Namespace: vs.Namespace, Name: vs.Name,
+			}.HashCode())
+		}
+	}
+	return &out
+}
+
+// DefaultSidecarScopeForWaypoint extends the gateway scope with mesh VirtualServices for waypoint routing.
+func DefaultSidecarScopeForWaypoint(ps *PushContext, configNamespace string) *SidecarScope {
+	out := DefaultSidecarScopeForGateway(ps, configNamespace)
+
+	waypointEgressListener := &IstioEgressListenerWrapper{
+		virtualServices: ps.virtualServicesForGateway(configNamespace, constants.IstioMeshGateway),
+	}
+	waypointEgressListener.configDependencies = buildEgressListenerConfigDependencies(waypointEgressListener.virtualServices)
+	out.EgressListeners = []*IstioEgressListenerWrapper{waypointEgressListener}
 
 	return out
 }
@@ -366,39 +424,58 @@ func initSidecarScopeInternalIndexes(ps *PushContext, sidecarScope *SidecarScope
 }
 
 func (sc *SidecarScope) collectImportedServices(ps *PushContext, configNamespace string) {
-	serviceMatchingPort := func(s *Service, ilw *IstioEgressListenerWrapper, ports sets.Set[int]) *Service {
-		if ilw.matchPort {
-			return serviceMatchingListenerPort(s, ilw)
-		}
-		return serviceMatchingVirtualServicePorts(s, ports)
+	imported := 0
+	for _, ilw := range sc.EgressListeners {
+		imported += len(ilw.services)
 	}
-
-	servicesAdded := make(map[host.Name]sidecarServiceIndex)
+	servicesAdded := make(map[host.Name]sidecarServiceIndex, imported)
+	sc.services = make([]*Service, 0, imported)
+	if len(sc.servicesByHostname) == 0 {
+		sc.servicesByHostname = make(map[host.Name]*Service, imported)
+	}
+	sc.shadowedServicesByHostname = make(map[host.Name][]*Service)
+	// appendDestination adds a VirtualService destination, recording the hostname's listener services if it
+	// adds the hostname or replaces its merged service with a different one (not just more ports).
+	appendDestination := func(s *Service) {
+		prev, found := servicesAdded[s.Hostname]
+		sc.appendSidecarServices(servicesAdded, s)
+		if _, f := sc.shadowedServicesByHostname[s.Hostname]; f {
+			return
+		}
+		if !found {
+			sc.shadowedServicesByHostname[s.Hostname] = nil
+		} else if !sameEgressService(servicesAdded[s.Hostname].svc, prev.svc) {
+			sc.shadowedServicesByHostname[s.Hostname] = []*Service{prev.svc}
+		}
+	}
 	for _, ilw := range sc.EgressListeners {
 		// First add the explicitly requested services, which take priority
 		for _, s := range ilw.services {
+			prev, found := servicesAdded[s.Hostname]
 			sc.appendSidecarServices(servicesAdded, s)
+			if services, f := sc.shadowedServicesByHostname[s.Hostname]; f {
+				sc.shadowedServicesByHostname[s.Hostname] = appendEgressService(services, s)
+			} else if found && !sameEgressService(prev.svc, s) {
+				sc.shadowedServicesByHostname[s.Hostname] = []*Service{prev.svc, s}
+			}
 		}
 
-		// Infer more possible destinations from virtual services
+		// Infer more possible destinations from virtual services. These are CDS dependencies,
+		// so select their ports using the route destinations, which may differ from the listener port.
 		// Services chosen here will not override services explicitly requested in ilw.services.
 		// That way, if there is ambiguity around what hostname to pick, a user can specify the one they
 		// want in the hosts field, and the potentially random choice below won't matter
 		for _, vs := range ilw.virtualServices {
-			// we don't need to add dependencies on delegate virtual services because they are handled by the virtual service controller
-			sc.AddConfigDependencies(ConfigKey{
-				Kind:      kind.VirtualService,
-				Namespace: vs.Namespace,
-				Name:      vs.Name,
-			}.HashCode())
+			// VirtualService dependency is answered by DependsOnConfig delegating to each
+			// EgressListener's own configDependencies, so it isn't tracked again here.
 			v := vs.Spec.(*networking.VirtualService)
 			for h, ports := range virtualServiceDestinationsFilteredBySourceNamespace(v, configNamespace) {
 				byNamespace := ps.ServiceIndex.HostnameAndNamespace[host.Name(h)]
 				// Default to this hostname in our config namespace
 				if s, ok := byNamespace[configNamespace]; ok {
 					// This won't overwrite hostnames that have already been found eg because they were requested in hosts
-					if matchedSvc := serviceMatchingPort(s, ilw, ports); matchedSvc != nil {
-						sc.appendSidecarServices(servicesAdded, matchedSvc)
+					if matchedSvc := serviceMatchingVirtualServicePorts(s, ports); matchedSvc != nil {
+						appendDestination(matchedSvc)
 					}
 				} else {
 					// We couldn't find the hostname in our config namespace
@@ -415,14 +492,33 @@ func (sc *SidecarScope) collectImportedServices(ps *PushContext, configNamespace
 						pickNamespace = pickBestVisibleNamespace
 					}
 					if ns := pickNamespace(ps, byNamespace, configNamespace); ns != "" {
-						if matchedSvc := serviceMatchingPort(byNamespace[ns], ilw, ports); matchedSvc != nil {
-							sc.appendSidecarServices(servicesAdded, matchedSvc)
+						if matchedSvc := serviceMatchingVirtualServicePorts(byNamespace[ns], ports); matchedSvc != nil {
+							appendDestination(matchedSvc)
 						}
 					}
 				}
 			}
 		}
 	}
+}
+
+// appendEgressService appends s unless it is already present.
+func appendEgressService(services []*Service, s *Service) []*Service {
+	for _, existing := range services {
+		if sameEgressService(existing, s) {
+			return services
+		}
+	}
+	return append(services, s)
+}
+
+// sameEgressService reports whether a and b are the same service, ignoring ports: listeners can select it directly
+// or as copies trimmed to different ports. Services sharing a hostname differ by name, registry or address.
+func sameEgressService(a, b *Service) bool {
+	return a == b || (a.Attributes.Namespace == b.Attributes.Namespace &&
+		a.Attributes.K8sAttributes.ObjectName == b.Attributes.K8sAttributes.ObjectName &&
+		a.Attributes.ServiceRegistry == b.Attributes.ServiceRegistry &&
+		a.DefaultAddress == b.DefaultAddress)
 }
 
 func (sc *SidecarScope) selectAuthnPolicies(ps *PushContext, configNamespace string) {
@@ -459,30 +555,10 @@ func (sc *SidecarScope) selectDestinationRules(ps *PushContext, configNamespace 
 			sc.destinationRules[s.Hostname] = drList
 			for _, dr := range drList {
 				for _, key := range dr.from {
-					sc.AddConfigDependencies(ConfigKey{
-						Kind:      kind.DestinationRule,
-						Name:      key.Name,
-						Namespace: key.Namespace,
-					}.HashCode())
-
 					sc.destinationRulesByNames[key] = dr.rule
 				}
 			}
 		}
-		sc.AddConfigDependencies(
-			ConfigKey{
-				Kind:      kind.ServiceEntry,
-				Name:      string(s.Hostname),
-				Namespace: s.Attributes.Namespace,
-			}.HashCode(),
-			// we do not directly depend on endpoints, but this is needed
-			// to only filter service endpoint updates for services we care about
-			ConfigKey{
-				Kind:      kind.Endpoints,
-				Name:      string(s.Hostname),
-				Namespace: s.Attributes.Namespace,
-			}.HashCode(),
-		)
 	}
 }
 
@@ -552,8 +628,19 @@ func convertIstioListenerToWrapper(ps *PushContext, configNamespace string,
 	}
 	out.services = out.selectServices(svces, configNamespace, hostsByNamespace)
 	out.mostSpecificWildcardVsIndex = computeWildcardHostVirtualServiceIndex(out.virtualServices, out.services)
+	out.configDependencies = buildEgressListenerConfigDependencies(out.virtualServices)
 
 	return out
+}
+
+// buildEgressListenerConfigDependencies computes the per-listener config dependency hashes (see
+// IstioEgressListenerWrapper.configDependencies) for the given listener's imported VirtualServices.
+func buildEgressListenerConfigDependencies(virtualServices []*config.Config) sets.Set[ConfigHash] {
+	deps := sets.New[ConfigHash]()
+	for _, vs := range virtualServices {
+		deps.Insert(ConfigKey{Kind: kind.VirtualService, Namespace: vs.Namespace, Name: vs.Name}.HashCode())
+	}
+	return deps
 }
 
 // servicesForExactHosts resolves the candidate services for an egress listener whose hosts are all exact
@@ -669,8 +756,16 @@ func (ilw *IstioEgressListenerWrapper) MostSpecificWildcardVirtualServiceIndex()
 	return ilw.mostSpecificWildcardVsIndex
 }
 
+// DependsOnConfig determines if this egress listener's built content depends on the given
+// VirtualService, via an O(1) lookup against the hashes precomputed in configDependencies rather
+// than scanning VirtualServices().
+func (ilw *IstioEgressListenerWrapper) DependsOnConfig(key ConfigKey) bool {
+	return ilw.configDependencies.Contains(key.HashCode())
+}
+
 // DependsOnConfig determines if the proxy depends on the given config.
 // Returns whether depends on this config or this kind of config is not scoped(unknown to be depended) here.
+// Gateway-specific scopes also depend on the VirtualServices bound to their gateways.
 func (sc *SidecarScope) DependsOnConfig(config ConfigKey, rootNs string) bool {
 	if sc == nil {
 		return true
@@ -686,7 +781,61 @@ func (sc *SidecarScope) DependsOnConfig(config ConfigKey, rootNs string) bool {
 		return true
 	}
 
-	return sc.configDependencies.Contains(config.HashCode())
+	switch config.Kind {
+	case kind.Endpoints:
+		// Only EDS uses endpoints, and only those of the merged service for the hostname.
+		if svc := sc.servicesByHostname[host.Name(config.Name)]; svc != nil && svc.Attributes.Namespace == config.Namespace {
+			return true
+		}
+	case kind.ServiceEntry:
+		// Listeners and the name table also use egress listener services shadowed by the merged one.
+		hostname := host.Name(config.Name)
+		if svc := sc.servicesByHostname[hostname]; svc != nil && svc.Attributes.Namespace == config.Namespace {
+			return true
+		}
+		for _, svc := range sc.shadowedServicesByHostname[hostname] {
+			if svc.Attributes.Namespace == config.Namespace {
+				return true
+			}
+		}
+	case kind.DNSName:
+		// Only the name table uses DNSName, and only with egress listener services, not VirtualService destinations.
+		hostname := host.Name(config.Name)
+		services, f := sc.shadowedServicesByHostname[hostname]
+		if !f {
+			if svc := sc.servicesByHostname[hostname]; svc != nil {
+				services = []*Service{svc}
+			}
+		}
+		for _, svc := range services {
+			if svc.Attributes.Namespace == config.Namespace {
+				return true
+			}
+		}
+	case kind.DestinationRule:
+		// Only DestinationRules selected for the scope's services.
+		if _, f := sc.destinationRulesByNames[types.NamespacedName{Name: config.Name, Namespace: config.Namespace}]; f {
+			return true
+		}
+	case kind.VirtualService:
+		// Each EgressListener tracks its own VirtualService dependencies.
+		for _, ilw := range sc.EgressListeners {
+			if ilw.DependsOnConfig(config) {
+				return true
+			}
+		}
+	}
+
+	// Dependencies added through AddConfigDependencies still apply.
+	hash := config.HashCode()
+	return sc.configDependencies.Contains(hash) || sc.gatewayConfigDependencies.Contains(hash)
+}
+
+// GatewayVirtualServices returns the VirtualServices bound to the namespace/name gateway in this scope.
+// Only the gateway-specific scopes of routers and ambient east-west gateways carry them. SetSidecarScope
+// selects those scopes from the proxy's merged gateways, so it must run after SetGatewaysForProxy.
+func (sc *SidecarScope) GatewayVirtualServices(gateway string) []*config.Config {
+	return sc.gatewayVirtualServices[gateway]
 }
 
 func (sc *SidecarScope) GetService(hostname host.Name) *Service {
@@ -754,6 +903,21 @@ func (sc *SidecarScope) Services() []*Service {
 // Services returns the list of services that are visible to a sidecar.
 func (sc *SidecarScope) ServicesByHostname() map[host.Name]*Service {
 	return sc.servicesByHostname
+}
+
+// ServicesForEgressHostname returns the egress listener services for the hostname, in listener order, including
+// those shadowed by ServicesByHostname.
+func (sc *SidecarScope) ServicesForEgressHostname(hostname host.Name) []*Service {
+	if sc.shadowedServicesByHostname == nil {
+		return nil
+	}
+	if services, f := sc.shadowedServicesByHostname[hostname]; f {
+		return services
+	}
+	if svc := sc.servicesByHostname[hostname]; svc != nil {
+		return []*Service{svc}
+	}
+	return nil
 }
 
 // Testing Only. This allows tests to inject a config without having the mock.
@@ -915,13 +1079,8 @@ func serviceMatchingListenerPort(service *Service, ilw *IstioEgressListenerWrapp
 			}
 			// when there are multiple ports, construct service with listener port
 			sc := service.ShallowCopy()
-			sc.Ports = []*Port{
-				{
-					Name:     port.Name,
-					Port:     port.Port,
-					Protocol: port.Protocol,
-				},
-			}
+			p := *port
+			sc.Ports = PortList{&p}
 			return sc
 		}
 	}
@@ -956,9 +1115,7 @@ func serviceMatchingVirtualServicePorts(service *Service, vsDestPorts sets.Set[i
 	// If the service has more than one port, and the Virtual Service only
 	// specifies destination ports not found in the service, we'll simply
 	// not add the service to the sidecar as an optimization, because
-	// traffic will not route properly anyway. This matches the above
-	// behavior in serviceMatchingListenerPort for ports specified on the
-	// sidecar egress listener.
+	// traffic will not route properly anyway.
 	log.Warnf("Failed to find any VirtualService destination ports %v exposed by Service %s", vsDestPorts, service.Hostname)
 	return nil
 }
@@ -1057,7 +1214,7 @@ func (sc *SidecarScope) appendSidecarServices(servicesAdded map[host.Name]sideca
 		}
 
 		// if both services have the same ports, no need to merge and we save a deepcopy
-		if existing.Ports.Equals(s.Ports) {
+		if existing.Ports.EqualsIgnoringTargetPorts(s.Ports) {
 			log.Debugf("Service %s/%s from registry %s ignored as it has the same ports as %s/%s/%s", s.Attributes.Namespace, s.Hostname,
 				s.Attributes.ServiceRegistry, existing.Attributes.Namespace, existing.Hostname, existing.Attributes.ServiceRegistry)
 			return

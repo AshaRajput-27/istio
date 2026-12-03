@@ -220,11 +220,7 @@ func injectRequired(ignored []string, config *Config, podSpec *corev1.PodSpec, m
 	var useDefault bool
 	var inject bool
 
-	objectSelector := annos[annotation.SidecarInject.Name]
-	if lbl, labelPresent := metadata.GetLabels()[label.SidecarInject.Name]; labelPresent {
-		// The label is the new API; if both are present we prefer the label
-		objectSelector = lbl
-	}
+	objectSelector := metadata.GetLabels()[label.SidecarInject.Name]
 	switch objectSelector {
 	case "true":
 		inject = true
@@ -400,9 +396,9 @@ func InboundTrafficPolicyMode(meshConfig *meshconfig.MeshConfig) string {
 // imageURL creates url from parts.
 // imageType is appended if not empty
 // if imageType is already present in the tag, then it is replaced.
-// registry.istio.io/release/proxyv2:1.12-distroless
+// docker.io/istio/proxyv2:1.12-distroless
 // gcr.io/gke-release/asm/proxyv2:1.11.2-asm.17-distroless
-// registry.istio.io/release/proxyv2:1.12
+// docker.io/istio/proxyv2:1.12
 func imageURL(hub, imageName, tag, imageType string) string {
 	return hub + "/" + imageName + ":" + updateImageTypeIfPresent(tag, imageType)
 }
@@ -474,7 +470,7 @@ func RunTemplate(params InjectionParameters) (mergedPod *corev1.Pod, templatePod
 		return nil, nil, err
 	}
 
-	proxyUID, proxyGID := GetProxyIDs(params.namespace)
+	proxyUID, proxyGID := GetProxyIDs(params.namespace, params.pod, params.sccs)
 
 	// When changing this, make sure to change TemplateInput in deploymentcontroller.go
 	data := SidecarTemplateData{
@@ -510,8 +506,14 @@ func RunTemplate(params InjectionParameters) (mergedPod *corev1.Pod, templatePod
 		if err != nil {
 			return nil, nil, err
 		}
+		// The rendered template is applied to both templatePod and mergedPod below. Convert it
+		// from YAML once instead of parsing the same YAML for each of them.
+		overlayJSON, err := yaml.YAMLToJSON(bbuf.Bytes())
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed applying injection overlay: %v", err)
+		}
 
-		templatePod, err = applyOverlayYAML(templatePod, bbuf.Bytes())
+		templatePod, err = applyOverlay(templatePod, overlayJSON)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed applying injection overlay: %v", err)
 		}
@@ -533,7 +535,7 @@ func RunTemplate(params InjectionParameters) (mergedPod *corev1.Pod, templatePod
 			mergedPod = mergedPod.DeepCopy()
 			mergedPod.Spec.Containers, mergedPod.Spec.InitContainers = moveContainer(mergedPod.Spec.Containers, mergedPod.Spec.InitContainers, ProxyContainerName)
 		}
-		mergedPod, err = applyOverlayYAML(mergedPod, bbuf.Bytes())
+		mergedPod, err = applyOverlay(mergedPod, overlayJSON)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed parsing generated injected YAML (check Istio sidecar injector configuration): %v", err)
 		}
@@ -775,7 +777,7 @@ func IntoObject(injector Injector, sidecarTemplate Templates, valuesConfig Value
 		templateValue := outValue.FieldByName("Spec").FieldByName("Template")
 		// `Template` is defined as a pointer in some older API
 		// definitions, e.g. ReplicationController
-		if templateValue.Kind() == reflect.Ptr {
+		if templateValue.Kind() == reflect.Pointer {
 			if templateValue.IsNil() {
 				return out, fmt.Errorf("spec.template is required value")
 			}
@@ -970,22 +972,31 @@ func updateClusterEnvs(container *corev1.Container, newKVs map[string]string) {
 	container.Env = envVars
 }
 
-// GetProxyIDs returns the UID and GID to be used in the RunAsUser and RunAsGroup fields in the template
-// Inspects the namespace metadata for hints and fallbacks to the usual value of 1337.
-func GetProxyIDs(namespace *corev1.Namespace) (uid int64, gid int64) {
+// GetProxyIDs returns the proxy RunAsUser/RunAsGroup. On OpenShift, a non-nil sccs resolves the
+// pod's SCC, which takes precedence over the namespace annotation; both fall back to 1337.
+func GetProxyIDs(namespace *corev1.Namespace, pod *corev1.Pod, sccs *SCCClient) (uid int64, gid int64) {
 	uid = constants.DefaultProxyUIDInt
 	gid = constants.DefaultProxyUIDInt
 
-	if namespace == nil {
-		return uid, gid
+	// Resolve OpenShift's preallocated UID/GID range from the namespace, then let a pod-specific SCC override it if one applies.
+	if namespace != nil {
+		if _, uidMax, err := getPreallocatedUIDRange(namespace); err == nil {
+			uid = *uidMax
+		}
+		if groups, err := getPreallocatedSupplementalGroups(namespace); err == nil && len(groups) > 0 {
+			gid = groups[0].Max
+		}
 	}
 
-	// Check for OpenShift specifics and returns the max number in the range specified in the namespace annotation
-	if _, uidMax, err := getPreallocatedUIDRange(namespace); err == nil {
-		uid = *uidMax
-	}
-	if groups, err := getPreallocatedSupplementalGroups(namespace); err == nil && len(groups) > 0 {
-		gid = groups[0].Max
+	if sccs != nil && pod != nil {
+		if sccUID, sccGID := getSCCProxyIDs(sccs, namespace, pod); sccUID != nil || sccGID != nil {
+			if sccUID != nil {
+				uid = *sccUID
+			}
+			if sccGID != nil {
+				gid = *sccGID
+			}
+		}
 	}
 
 	return uid, gid

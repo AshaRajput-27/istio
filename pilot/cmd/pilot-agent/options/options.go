@@ -59,6 +59,11 @@ var (
 	workloadIdentitySocketFile = env.Register("WORKLOAD_IDENTITY_SOCKET_FILE", security.DefaultWorkloadIdentitySocketFile,
 		fmt.Sprintf("SPIRE workload identity SDS socket filename. If set, an SDS socket with this name must exist at %s", security.WorkloadIdentityPath)).Get()
 
+	workloadIdentitySocketTimeout = env.Register("WORKLOAD_IDENTITY_SOCKET_TIMEOUT", security.DefaultWorkloadIdentitySocketTimeout,
+		fmt.Sprintf("How long to wait at startup for the workload identity SDS socket at %s to appear and become healthy. "+
+			"This is useful when an external SDS provider, such as SPIRE, may bind its socket after the agent starts. "+
+			"If zero (the default), the socket is checked once and the agent does not wait.", security.WorkloadIdentityPath)).Get()
+
 	// set to "SYSTEM" for ACME/public signed CA servers.
 	caRootCA = env.Register("CA_ROOT_CA", "",
 		"Explicitly set the root CA to expect for the CA connection.").Get()
@@ -105,6 +110,9 @@ var (
 	// DNSCaptureByAgent is a copy of the env var in the init code.
 	DNSCaptureByAgent = env.Register("ISTIO_META_DNS_CAPTURE", false,
 		"If set to true, enable the capture of outgoing DNS packets on port 53, redirecting to istio-agent on :15053")
+	DeltaNDS = env.Register("ISTIO_META_DELTA_NDS", false,
+		"If set to true, enable incremental Name Discovery Service updates on Delta ADS streams. Agents using the legacy IP "+
+			"allocator (PILOT_ENABLE_IP_AUTOALLOCATE=false with ISTIO_META_DNS_AUTO_ALLOCATE) receive full tables")
 	// EnableDNSAtGateway enables DNS server at Gateways.
 	EnableDNSAtGateway = env.Register("ISTIO_META_ENABLE_DNS_SERVER", false,
 		"If set to true, starts the DNS server on :15053. This won't automatically capture the DNS traffic and can be used "+

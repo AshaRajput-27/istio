@@ -68,6 +68,15 @@ type EndpointShards struct {
 	// Due to the larger time, it is still possible that connection errors will occur while
 	// CDS is updated.
 	ServiceAccounts sets.String
+
+	// mtlsPorts is the last set of ports UpdateInferredMTLS saw with endpoints, none of them with TLS disabled.
+	mtlsPorts sets.Set[endpointPortKey]
+}
+
+// endpointPortKey identifies a service port the way CopyEndpoints groups endpoints.
+type endpointPortKey struct {
+	name   string
+	legacy int
 }
 
 // Keys gives a sorted list of keys for EndpointShards.Shards.
@@ -125,6 +134,7 @@ func (es *EndpointShards) DeepCopy() *EndpointShards {
 	res := &EndpointShards{
 		Shards:          make(map[ShardKey][]*IstioEndpoint, len(es.Shards)),
 		ServiceAccounts: es.ServiceAccounts.Copy(),
+		mtlsPorts:       es.mtlsPorts.Copy(),
 	}
 	for k, v := range es.Shards {
 		res.Shards[k] = make([]*IstioEndpoint, 0, len(v))
@@ -286,7 +296,8 @@ const (
 	NoPush PushType = iota
 	// IncrementalPush just pushes endpoints.
 	IncrementalPush
-	// FullPush triggers full push - typically used for new services.
+	// FullPush triggers full push - used when endpoint changes require regenerating more than EDS,
+	// such as a change to the set of service accounts backing a service.
 	FullPush
 )
 
@@ -299,6 +310,31 @@ func (e *EndpointIndex) UpdateServiceEndpoints(
 	namespace string,
 	istioEndpoints []*IstioEndpoint,
 	logPushType bool,
+) PushType {
+	return e.updateServiceEndpoints(shard, hostname, namespace, istioEndpoints, logPushType, true)
+}
+
+// ReplaceServiceEndpoints is UpdateServiceEndpoints for callers that only publish endpoints when they
+// changed, such as krt collections, which already compare every endpoint. It skips the per-endpoint diff
+// and always pushes, but still tracks ServiceAccounts, which can require a full push.
+// Unlike UpdateServiceEndpoints, adding only endpoints that are not ready still triggers a push.
+func (e *EndpointIndex) ReplaceServiceEndpoints(
+	shard ShardKey,
+	hostname string,
+	namespace string,
+	istioEndpoints []*IstioEndpoint,
+	logPushType bool,
+) PushType {
+	return e.updateServiceEndpoints(shard, hostname, namespace, istioEndpoints, logPushType, false)
+}
+
+func (e *EndpointIndex) updateServiceEndpoints(
+	shard ShardKey,
+	hostname string,
+	namespace string,
+	istioEndpoints []*IstioEndpoint,
+	logPushType bool,
+	diff bool,
 ) PushType {
 	if len(istioEndpoints) == 0 {
 		// Should delete the service EndpointShards when endpoints become zero to prevent memory leak,
@@ -316,23 +352,22 @@ func (e *EndpointIndex) UpdateServiceEndpoints(
 
 	pushType := IncrementalPush
 	// Find endpoint shard for this service, if it is available - otherwise create a new one.
-	ep, created := e.GetOrCreateEndpointShard(hostname, namespace)
-	// If we create a new endpoint shard, that means we have not seen the service earlier. We should do a full push.
-	if created {
-		if logPushType {
-			log.Infof("Full push, new service %s/%s", namespace, hostname)
-		} else {
-			log.Infof("Cache Update, new service %s/%s", namespace, hostname)
-		}
-		pushType = FullPush
-	}
+	// Creating a shard means we have not seen endpoints for this service before, but it does not
+	// warrant a full push. Endpoints are recorded below regardless of the push type, and registries
+	// trigger their own service update (a kind.ServiceEntry ConfigUpdate, see initRegistryEventHandlers)
+	// whenever a service is added, which re-initializes the service registry and picks these endpoints
+	// up. If the service is not known yet, an endpoint-only push is simply a no-op until it is.
+	ep, _ := e.GetOrCreateEndpointShard(hostname, namespace)
 
 	ep.Lock()
 	defer ep.Unlock()
 	oldIstioEndpoints := ep.Shards[shard]
-	newIstioEndpoints, needPush := endpointUpdateRequiresPush(oldIstioEndpoints, istioEndpoints)
+	newIstioEndpoints, needPush := istioEndpoints, true
+	if diff {
+		newIstioEndpoints, needPush = endpointUpdateRequiresPush(oldIstioEndpoints, istioEndpoints)
+	}
 
-	if pushType != FullPush && !needPush {
+	if !needPush {
 		log.Debugf("No push, either old endpoint health status did not change or new endpoint came with unhealthy status, %v", hostname)
 		pushType = NoPush
 	}
@@ -343,8 +378,7 @@ func (e *EndpointIndex) UpdateServiceEndpoints(
 	saUpdated := updateShardServiceAccount(ep, hostname)
 
 	// For existing endpoints, we need to do full push if service accounts change.
-	if saUpdated && pushType != FullPush {
-		// Avoid extra logging if already a full push
+	if saUpdated {
 		if logPushType {
 			log.Infof("Full push, service accounts changed, %v", hostname)
 		} else {
@@ -377,7 +411,7 @@ func endpointUpdateRequiresPush(oldIstioEndpoints []*IstioEndpoint, incomingEndp
 	// will ensure that if a new pod comes with a non ready endpoint,
 	// we do not unnecessarily push that config to Envoy.
 	omap := make(map[string]*IstioEndpoint, len(oldIstioEndpoints))
-	nmap := make(map[string]*IstioEndpoint, len(newIstioEndpoints))
+	nmap := make(map[string]*IstioEndpoint, len(incomingEndpoints))
 	// Add new endpoints only if they are ever ready once to shards
 	// so that full push does not send them from shards.
 	for _, oie := range oldIstioEndpoints {
@@ -417,6 +451,36 @@ func endpointUpdateRequiresPush(oldIstioEndpoints []*IstioEndpoint, incomingEndp
 	}
 
 	return newIstioEndpoints, needPush
+}
+
+// UpdateInferredMTLS records which ports of the service would be inferred as mTLS by
+// PushContext.BestEffortInferServiceMTLSMode for passthrough traffic, across all shards,
+// and reports whether that changed since the last call.
+func (e *EndpointIndex) UpdateInferredMTLS(hostname, namespace string) bool {
+	shards, ok := e.ShardsForService(hostname, namespace)
+	if !ok {
+		return false
+	}
+	shards.Lock()
+	defer shards.Unlock()
+	ports := sets.New[endpointPortKey]()
+	disabled := sets.New[endpointPortKey]()
+	for _, eps := range shards.Shards {
+		for _, ep := range eps {
+			k := endpointPortKey{name: ep.ServicePortName, legacy: ep.LegacyClusterPortKey}
+			if ep.TLSMode == DisabledTLSModeLabel {
+				disabled.Insert(k)
+			} else {
+				ports.Insert(k)
+			}
+		}
+	}
+	ports.DeleteAllSet(disabled)
+	if ports.Equals(shards.mtlsPorts) {
+		return false
+	}
+	shards.mtlsPorts = ports
+	return true
 }
 
 // updateShardServiceAccount updates the service endpoints' sa when service/endpoint event happens.

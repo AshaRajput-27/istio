@@ -126,30 +126,6 @@ func TestInjectRequired(t *testing.T) {
 		},
 		{
 			config: &Config{
-				Policy: InjectionPolicyEnabled,
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "force-on-policy",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "true"},
-			},
-			want: true,
-		},
-		{
-			config: &Config{
-				Policy: InjectionPolicyEnabled,
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "force-off-policy",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "false"},
-			},
-			want: false,
-		},
-		{
-			config: &Config{
 				Policy: InjectionPolicyDisabled,
 			},
 			podSpec: podSpec,
@@ -168,54 +144,6 @@ func TestInjectRequired(t *testing.T) {
 			meta: metav1.ObjectMeta{
 				Name:      "default-policy",
 				Namespace: "test-namespace",
-			},
-			want: false,
-		},
-		{
-			config: &Config{
-				Policy: InjectionPolicyDisabled,
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "force-on-policy",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "true"},
-			},
-			want: true,
-		},
-		{
-			config: &Config{
-				Policy: InjectionPolicyDisabled,
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "force-off-policy",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "false"},
-			},
-			want: false,
-		},
-		{
-			config: &Config{
-				Policy: InjectionPolicyEnabled,
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "invalid-inject-value-yes",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "yes"},
-			},
-			want: true,
-		},
-		{
-			config: &Config{
-				Policy: InjectionPolicyDisabled,
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "invalid-inject-value-on",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "on"},
 			},
 			want: false,
 		},
@@ -426,48 +354,6 @@ func TestInjectRequired(t *testing.T) {
 		{
 			config: &Config{
 				Policy:              InjectionPolicyEnabled,
-				NeverInjectSelector: []metav1.LabelSelector{*parseToLabelSelector(t, "foo")},
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "policy-enabled-annotation-true-never-inject",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "true"},
-				Labels:      map[string]string{"foo": "", "foo2": "bar2"},
-			},
-			want: true,
-		},
-		{
-			config: &Config{
-				Policy:               InjectionPolicyEnabled,
-				AlwaysInjectSelector: []metav1.LabelSelector{*parseToLabelSelector(t, "foo")},
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "policy-enabled-annotation-false-always-inject",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "false"},
-				Labels:      map[string]string{"foo": "", "foo2": "bar2"},
-			},
-			want: false,
-		},
-		{
-			config: &Config{
-				Policy:               InjectionPolicyDisabled,
-				AlwaysInjectSelector: []metav1.LabelSelector{*parseToLabelSelector(t, "foo")},
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "policy-disabled-annotation-false-always-inject",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "false"},
-				Labels:      map[string]string{"foo": "", "foo2": "bar2"},
-			},
-			want: false,
-		},
-		{
-			config: &Config{
-				Policy:              InjectionPolicyEnabled,
 				NeverInjectSelector: []metav1.LabelSelector{*parseToLabelSelector(t, "foo"), *parseToLabelSelector(t, "bar")},
 			},
 			podSpec: podSpec,
@@ -493,20 +379,6 @@ func TestInjectRequired(t *testing.T) {
 		},
 		{
 			config: &Config{
-				Policy:              InjectionPolicyDisabled,
-				NeverInjectSelector: []metav1.LabelSelector{*parseToLabelSelector(t, "foo")},
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "policy-disabled-annotation-true-never-inject",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "true"},
-				Labels:      map[string]string{"foo": "", "foo2": "bar2"},
-			},
-			want: true,
-		},
-		{
-			config: &Config{
 				Policy: InjectionPolicyDisabled,
 			},
 			podSpec: podSpec,
@@ -523,36 +395,9 @@ func TestInjectRequired(t *testing.T) {
 			},
 			podSpec: podSpec,
 			meta: metav1.ObjectMeta{
-				Name:        "policy-disabled-both-enabled",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "true"},
-				Labels:      map[string]string{label.SidecarInject.Name: "true"},
-			},
-			want: true,
-		},
-		{
-			config: &Config{
-				Policy: InjectionPolicyDisabled,
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "policy-disabled-label-enabled-annotation-disabled",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "false"},
-				Labels:      map[string]string{label.SidecarInject.Name: "true"},
-			},
-			want: true,
-		},
-		{
-			config: &Config{
-				Policy: InjectionPolicyDisabled,
-			},
-			podSpec: podSpec,
-			meta: metav1.ObjectMeta{
-				Name:        "policy-disabled-label-disabled-annotation-enabled",
-				Namespace:   "test-namespace",
-				Annotations: map[string]string{annotation.SidecarInject.Name: "true"},
-				Labels:      map[string]string{label.SidecarInject.Name: "false"},
+				Name:      "policy-disabled-label-disabled",
+				Namespace: "test-namespace",
+				Labels:    map[string]string{label.SidecarInject.Name: "false"},
 			},
 			want: false,
 		},
@@ -848,7 +693,7 @@ func makeTestData(t testing.TB, skip bool, apiVersion string) []byte {
 	}
 
 	if skip {
-		pod.ObjectMeta.Annotations[annotation.SidecarInject.Name] = "false"
+		pod.ObjectMeta.Labels = map[string]string{label.SidecarInject.Name: "false"}
 	}
 
 	raw, err := json.Marshal(&pod)
@@ -906,6 +751,7 @@ func createWebhook(t testing.TB, cfg *Config, pcResources int) *Webhook {
 	// mesh config
 	m := mesh.DefaultMeshConfig()
 	store := model.NewFakeStore()
+	go store.Run(test.NewStop(t))
 	for i := 0; i < pcResources; i++ {
 		store.Create(newProxyConfig(fmt.Sprintf("pc-%d", i), "istio-system", &v1beta12.ProxyConfig{
 			Concurrency: &wrapperspb.Int32Value{Value: int32(i % 5)},
@@ -1793,6 +1639,26 @@ func TestApplySecurePrometheusAnnotation(t *testing.T) {
 
 	t.Run("sidecar: auto-annotates from ENVOY_SECURE_MERGED_METRICS_PORT", func(t *testing.T) {
 		pod := newPod([]corev1.EnvVar{
+			{Name: "ENVOY_SECURE_MERGED_METRICS_PORT", Value: "15092"},
+		}, nil)
+		applySecurePrometheusAnnotation(pod)
+		if got := pod.Annotations["prometheus.istio.io/secure-port"]; got != "15092" {
+			t.Errorf("prometheus.istio.io/secure-port = %q, want 15092", got)
+		}
+	})
+
+	t.Run("sidecar: auto-annotates from ENVOY_SECURE_METRICS_PORT", func(t *testing.T) {
+		pod := newPod([]corev1.EnvVar{
+			{Name: "ENVOY_SECURE_METRICS_PORT", Value: "15091"},
+		}, nil)
+		applySecurePrometheusAnnotation(pod)
+		if got := pod.Annotations["prometheus.istio.io/secure-envoy-port"]; got != "15091" {
+			t.Errorf("prometheus.istio.io/secure-envoy-port = %q, want 15091", got)
+		}
+	})
+
+	t.Run("sidecar: auto-annotates both secure-port and secure-envoy-port", func(t *testing.T) {
+		pod := newPod([]corev1.EnvVar{
 			{Name: "ENVOY_SECURE_METRICS_PORT", Value: "15091"},
 			{Name: "ENVOY_SECURE_MERGED_METRICS_PORT", Value: "15092"},
 		}, nil)
@@ -1800,37 +1666,53 @@ func TestApplySecurePrometheusAnnotation(t *testing.T) {
 		if got := pod.Annotations["prometheus.istio.io/secure-port"]; got != "15092" {
 			t.Errorf("prometheus.istio.io/secure-port = %q, want 15092", got)
 		}
+		if got := pod.Annotations["prometheus.istio.io/secure-envoy-port"]; got != "15091" {
+			t.Errorf("prometheus.istio.io/secure-envoy-port = %q, want 15091", got)
+		}
 	})
 
 	t.Run("gateway: direct env var is picked up (no proxyMetadata annotation needed)", func(t *testing.T) {
 		// Simulates a gateway pod where env is set directly on the container.
 		pod := newPod([]corev1.EnvVar{
+			{Name: "ENVOY_SECURE_METRICS_PORT", Value: "15091"},
 			{Name: "ENVOY_SECURE_MERGED_METRICS_PORT", Value: "15092"},
 		}, nil)
 		applySecurePrometheusAnnotation(pod)
 		if got := pod.Annotations["prometheus.istio.io/secure-port"]; got != "15092" {
 			t.Errorf("prometheus.istio.io/secure-port = %q, want 15092", got)
 		}
+		if got := pod.Annotations["prometheus.istio.io/secure-envoy-port"]; got != "15091" {
+			t.Errorf("prometheus.istio.io/secure-envoy-port = %q, want 15091", got)
+		}
 	})
 
 	t.Run("user-set annotation is not overwritten", func(t *testing.T) {
 		pod := newPod([]corev1.EnvVar{
+			{Name: "ENVOY_SECURE_METRICS_PORT", Value: "15091"},
 			{Name: "ENVOY_SECURE_MERGED_METRICS_PORT", Value: "15092"},
 		}, map[string]string{
-			"prometheus.istio.io/secure-port": "19999",
+			"prometheus.istio.io/secure-port":       "19999",
+			"prometheus.istio.io/secure-envoy-port": "19998",
 		})
 		applySecurePrometheusAnnotation(pod)
 		if got := pod.Annotations["prometheus.istio.io/secure-port"]; got != "19999" {
 			t.Errorf("user annotation overwritten: got %q, want 19999", got)
 		}
+		if got := pod.Annotations["prometheus.istio.io/secure-envoy-port"]; got != "19998" {
+			t.Errorf("user annotation overwritten: got %q, want 19998", got)
+		}
 	})
 
 	t.Run("disabled (port=0) does not annotate", func(t *testing.T) {
 		pod := newPod([]corev1.EnvVar{
+			{Name: "ENVOY_SECURE_METRICS_PORT", Value: "0"},
 			{Name: "ENVOY_SECURE_MERGED_METRICS_PORT", Value: "0"},
 		}, nil)
 		applySecurePrometheusAnnotation(pod)
 		if _, ok := pod.Annotations["prometheus.istio.io/secure-port"]; ok {
+			t.Error("expected no annotation when port is 0, but one was set")
+		}
+		if _, ok := pod.Annotations["prometheus.istio.io/secure-envoy-port"]; ok {
 			t.Error("expected no annotation when port is 0, but one was set")
 		}
 	})
@@ -1842,6 +1724,9 @@ func TestApplySecurePrometheusAnnotation(t *testing.T) {
 		applySecurePrometheusAnnotation(pod)
 		if _, ok := pod.Annotations["prometheus.istio.io/secure-port"]; ok {
 			t.Error("expected no annotation when ENVOY_SECURE_MERGED_METRICS_PORT is absent")
+		}
+		if _, ok := pod.Annotations["prometheus.istio.io/secure-envoy-port"]; ok {
+			t.Error("expected no annotation when ENVOY_SECURE_METRICS_PORT is absent")
 		}
 	})
 

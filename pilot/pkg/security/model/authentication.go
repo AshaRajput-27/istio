@@ -62,9 +62,28 @@ var SDSAdsConfig = &core.ConfigSource{
 	ResourceApiVersion: core.ApiVersion_V3,
 }
 
-// ConstructSdsSecretConfigForCredential constructs SDS secret configuration used
-// from certificates referenced by credentialName in DestinationRule or Gateway.
+// ConstructSdsSecretConfigForCredential constructs SDS secret configuration
+// referencing a credential by name, resolved from a DestinationRule or Gateway.
 func ConstructSdsSecretConfigForCredential(name string, credentialSocketExist bool, push *model.PushContext) *tls.SdsSecretConfig {
+	return constructSdsSecretConfigForCredential(name, credentialSocketExist, push, false)
+}
+
+// ConstructSdsSecretConfigForCaCredential constructs SDS secret configuration
+// referencing a CA certificate, for a credential name stored in a
+// DestinationRule's ClientTLSSettings, either in caCertCredentialName or
+// credentialName with the CA cert suffix appended.
+//
+// It differs for "sds://" names. The "-cacert" suffix is never appended to
+// them, because the resource name is sent verbatim to the external SDS server.
+// If no external SDS server is reachable we fall back to resolving the name as
+// a Kubernetes Secret via istiod, and at that point the suffix is what tells
+// istiod to serve the CA rather than the certificate and key, so it has to be
+// restored.
+func ConstructSdsSecretConfigForCaCredential(name string, credentialSocketExist bool, push *model.PushContext) *tls.SdsSecretConfig {
+	return constructSdsSecretConfigForCredential(name, credentialSocketExist, push, true)
+}
+
+func constructSdsSecretConfigForCredential(name string, credentialSocketExist bool, push *model.PushContext, isCA bool) *tls.SdsSecretConfig {
 	if name == "" {
 		return nil
 	}
@@ -91,23 +110,26 @@ func ConstructSdsSecretConfigForCredential(name string, credentialSocketExist bo
 		if credentialSocketExist {
 			// Preserve full name (including sds:// prefix) for backward compatibility —
 			// existing UDS-based SDS agents expect the complete credentialName as the resource name.
-			return ConstructSdsSecretConfigForCredentialSocket(name, security.SDSExternalClusterName)
+			return ConstructSdsSecretConfigForCredentialSocket(name, security.SDSExternalClusterName, "")
 		}
 		if push != nil {
 			for _, provider := range push.Mesh.ExtensionProviders {
 				if provider.GetSds() != nil {
-					_, cluster, err := model.LookupCluster(push, provider.GetSds().Service, int(provider.GetSds().Port))
+					hostName, cluster, err := model.LookupCluster(push, provider.GetSds().Service, int(provider.GetSds().Port))
 					if err != nil {
 						model.IncLookupClusterFailures("externalSds")
 						log.Errorf("could not find cluster for external sds provider %q: %v", provider.GetSds(), err)
 						return nil
 					}
-					return ConstructSdsSecretConfigForCredentialSocket(resourceName, cluster)
+					return ConstructSdsSecretConfigForCredentialSocket(resourceName, cluster, hostName)
 				}
 			}
 		}
 		// No UDS socket or extension provider — fall back to ADS (Kubernetes Secret via istiod)
 		name = resourceName
+		if isCA {
+			name = normalizeCaCertCredentialName(name)
+		}
 	}
 
 	return &tls.SdsSecretConfig{
@@ -117,7 +139,7 @@ func ConstructSdsSecretConfigForCredential(name string, credentialSocketExist bo
 }
 
 // ConstructSdsSecretConfigForCredentialSocket constructs SDS Secret Configuration based on CredentialNameSocketPath
-func ConstructSdsSecretConfigForCredentialSocket(name string, clusterName string) *tls.SdsSecretConfig {
+func ConstructSdsSecretConfigForCredentialSocket(name string, clusterName string, hostName string) *tls.SdsSecretConfig {
 	return &tls.SdsSecretConfig{
 		Name: name,
 		SdsConfig: &core.ConfigSource{
@@ -129,7 +151,10 @@ func ConstructSdsSecretConfigForCredentialSocket(name string, clusterName string
 					GrpcServices: []*core.GrpcService{
 						{
 							TargetSpecifier: &core.GrpcService_EnvoyGrpc_{
-								EnvoyGrpc: &core.GrpcService_EnvoyGrpc{ClusterName: clusterName},
+								EnvoyGrpc: &core.GrpcService_EnvoyGrpc{
+									ClusterName: clusterName,
+									Authority:   hostName,
+								},
 							},
 						},
 					},
@@ -158,6 +183,22 @@ func ApplyToCommonTLSContext(tlsContext *tls.CommonTlsContext, proxy *model.Prox
 	subjectAltNames []string, crl string, trustDomainAliases []string, validateClient bool,
 	tlsCertificates []*networking.ServerTLSSettings_TLSCertificate,
 	allowInsecure bool,
+) {
+	applyToCommonTLSContext(tlsContext, proxy, subjectAltNames, crl, trustDomainAliases, validateClient, tlsCertificates, allowInsecure, false)
+}
+
+// ApplyToCommonTLSContextForGateway configures mounted Gateway certificates, including rotating file CRLs for supported agents.
+func ApplyToCommonTLSContextForGateway(tlsContext *tls.CommonTlsContext, proxy *model.Proxy,
+	subjectAltNames []string, crl string, trustDomainAliases []string, validateClient bool,
+	tlsCertificates []*networking.ServerTLSSettings_TLSCertificate, allowInsecure bool,
+) {
+	fileCRL := proxy.IstioVersion != nil && proxy.VersionGreaterOrEqual(&model.IstioVersion{Major: 1, Minor: 33})
+	applyToCommonTLSContext(tlsContext, proxy, subjectAltNames, crl, trustDomainAliases, validateClient, tlsCertificates, allowInsecure, fileCRL)
+}
+
+func applyToCommonTLSContext(tlsContext *tls.CommonTlsContext, proxy *model.Proxy,
+	subjectAltNames []string, crl string, trustDomainAliases []string, validateClient bool,
+	tlsCertificates []*networking.ServerTLSSettings_TLSCertificate, allowInsecure, fileCRL bool,
 ) {
 	sdsSecretConfigs := make([]*tls.SdsSecretConfig, 0)
 	customFileSDSServer := proxy.Metadata.Raw[security.CredentialFileMetaDataName] == "true"
@@ -200,7 +241,8 @@ func ApplyToCommonTLSContext(tlsContext *tls.CommonTlsContext, proxy *model.Prox
 		defaultValidationContext := &tls.CertificateValidationContext{
 			MatchSubjectAltNames: matchSAN,
 		}
-		if crl != "" {
+		crlInSDS := fileCRL && caCert != "" && crl != ""
+		if crl != "" && !crlInSDS {
 			defaultValidationContext.Crl = &core.DataSource{
 				Specifier: &core.DataSource_Filename{
 					Filename: crl,
@@ -212,6 +254,9 @@ func ApplyToCommonTLSContext(tlsContext *tls.CommonTlsContext, proxy *model.Prox
 		}
 		caRes := security.SdsCertificateConfig{
 			CaCertificatePath: caCert,
+		}
+		if crlInSDS {
+			caRes.CRLPath = crl
 		}
 		tlsContext.ValidationContextType = &tls.CommonTlsContext_CombinedValidationContext{
 			CombinedValidationContext: &tls.CommonTlsContext_CombinedCertificateValidationContext{
@@ -231,11 +276,27 @@ func constructSdsSecretConfig(maybeFileName string, fallbackName string, customF
 	return pm.ConstructSdsSecretConfig(model.GetOrDefault(maybeFileName, fallbackName))
 }
 
+// normalizeCaCertCredentialName appends the "-cacert" suffix that istiod uses
+// to distinguish a CA SDS resource. The suffix is used when looking up the
+// secret, but we fallback to the unsuffixed name. We do not append the
+// "-cacert" suffix given a few cases: The resource already contains the
+// prefix, is not a Kubernetes Secret, or is an invalid secret type.
+func normalizeCaCertCredentialName(name string) string {
+	if name == "" ||
+		strings.HasSuffix(name, SdsCaSuffix) ||
+		strings.HasPrefix(name, credentials.KubernetesConfigMapTypeURI) ||
+		strings.HasPrefix(name, security.SDSExternalCredentialPrefix) ||
+		strings.HasPrefix(name, credentials.InvalidSecretTypeURI) {
+		return name
+	}
+	return name + SdsCaSuffix
+}
+
 // ApplyCustomSDSToClientCommonTLSContext applies the customized sds to CommonTlsContext
 func ApplyCustomSDSToClientCommonTLSContext(tlsContext *tls.CommonTlsContext,
 	tlsOpts *networking.ClientTLSSettings, credentialSocketExist bool,
 ) {
-	if tlsOpts.Mode == networking.ClientTLSSettings_MUTUAL {
+	if tlsOpts.Mode == networking.ClientTLSSettings_MUTUAL && tlsOpts.CredentialName != "" {
 		// create SDS config for gateway to fetch key/cert from agent.
 		tlsContext.TlsCertificateSdsSecretConfigs = []*tls.SdsSecretConfig{
 			ConstructSdsSecretConfigForCredential(tlsOpts.CredentialName, credentialSocketExist, nil),
@@ -247,16 +308,33 @@ func ApplyCustomSDSToClientCommonTLSContext(tlsContext *tls.CommonTlsContext,
 		return
 	}
 
+	caCert := tlsOpts.CaCertCredentialName
+	if caCert == "" {
+		if tlsOpts.CredentialName == "" {
+			return
+		}
+		caCert = tlsOpts.CredentialName + SdsCaSuffix
+	} else {
+		caCert = normalizeCaCertCredentialName(caCert)
+	}
+
 	// create SDS config for gateway to fetch certificate validation context
 	// at gateway agent.
 	defaultValidationContext := &tls.CertificateValidationContext{
 		MatchSubjectAltNames: util.StringToExactMatch(tlsOpts.SubjectAltNames),
 	}
+	if tlsOpts.GetCaCrl() != "" {
+		defaultValidationContext.Crl = &core.DataSource{
+			Specifier: &core.DataSource_Filename{
+				Filename: tlsOpts.GetCaCrl(),
+			},
+		}
+	}
 	tlsContext.ValidationContextType = &tls.CommonTlsContext_CombinedValidationContext{
 		CombinedValidationContext: &tls.CommonTlsContext_CombinedCertificateValidationContext{
 			DefaultValidationContext: defaultValidationContext,
-			ValidationContextSdsSecretConfig: ConstructSdsSecretConfigForCredential(
-				tlsOpts.CredentialName+SdsCaSuffix, credentialSocketExist, nil),
+			ValidationContextSdsSecretConfig: ConstructSdsSecretConfigForCaCredential(
+				caCert, credentialSocketExist, nil),
 		},
 	}
 }

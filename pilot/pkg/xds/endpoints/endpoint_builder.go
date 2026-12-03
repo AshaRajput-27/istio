@@ -90,12 +90,16 @@ type EndpointBuilder struct {
 	canonicalServiceForMeshExternal bool
 	isSelfDiscoveryCluster          bool
 	supportsUnhealthyEndpoints      bool
+
+	// unknownIdentity is set by BuildClusterLoadAssignment when an mTLS endpoint
+	// uses a service account missing from this push's SAN list. Not part of the key.
+	unknownIdentity bool
 }
 
 func NewEndpointBuilder(clusterName string, proxy *model.Proxy, push *model.PushContext) EndpointBuilder {
 	dir, subsetName, hostname, port := model.ParseSubsetKey(clusterName)
 
-	svc := push.ServiceForHostname(proxy, hostname)
+	svc := proxy.SidecarScope.GetService(hostname)
 	var dr *model.ConsolidatedDestRule
 	if svc != nil {
 		dr = proxy.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, proxy, svc.Hostname)
@@ -316,6 +320,16 @@ func (b *EndpointBuilder) WriteHash(h hash.Hash) {
 	}
 	h.Write(Separator)
 
+	// CDS takes allowed SANs from the push context. Key endpoints by the same
+	// identities so a push never reuses EDS generated for a different SAN list.
+	if b.push != nil && b.service != nil {
+		for _, sa := range b.push.ServiceAccounts(b.service.Hostname, b.service.Attributes.Namespace) {
+			h.WriteString(sa)
+			h.Write(Slash)
+		}
+	}
+	h.Write(Separator)
+
 	if b.proxyView != nil {
 		h.WriteString(b.proxyView.String())
 	}
@@ -381,6 +395,17 @@ func (e *LocalityEndpoints) append(ep *model.IstioEndpoint, le *endpoint.LbEndpo
 	e.llbEndpoints.LbEndpoints = append(e.llbEndpoints.LbEndpoints, le)
 }
 
+// IstioEndpoints returns the IstioEndpoints backing this locality group, in the same order as
+// LbEndpoints().LbEndpoints, so callers can safely correlate the two by index.
+func (e *LocalityEndpoints) IstioEndpoints() []*model.IstioEndpoint {
+	return e.istioEndpoints
+}
+
+// LbEndpoints returns the envoy LocalityLbEndpoints for this locality group.
+func (e *LocalityEndpoints) LbEndpoints() *endpoint.LocalityLbEndpoints {
+	return &e.llbEndpoints
+}
+
 func (e *LocalityEndpoints) refreshWeight() {
 	var weight *wrapperspb.UInt32Value
 	if len(e.llbEndpoints.LbEndpoints) == 0 {
@@ -412,12 +437,19 @@ func (b *EndpointBuilder) FromServiceEndpoints() []*endpoint.LocalityLbEndpoints
 	return ExtractEnvoyEndpoints(b.generate(svcEps, false))
 }
 
-// IstioEndpoints returns IstioEndpoints from the PushContext's snapshotted ServiceIndex.
-func (b *EndpointBuilder) IstioEndpoints() []*model.IstioEndpoint {
+// FromServiceEndpointsByLocality builds the same locality groups as FromServiceEndpoints, but
+// keeps each group's IstioEndpoints paired with its LocalityLbEndpoints (same order and length)
+// instead of discarding them. Used for CDS DNS clusters, whose endpoints may span more than one
+// locality, so per-locality failover priority can be computed without misaligning indices across
+// locality groups.
+func (b *EndpointBuilder) FromServiceEndpointsByLocality() []*LocalityEndpoints {
 	if b == nil {
 		return nil
 	}
-	return b.push.ServiceEndpointsByPort(b.service, b.port, b.subsetLabels)
+	svcEps := b.push.ServiceEndpointsByPort(b.service, b.port, b.subsetLabels)
+	// don't use the pre-computed endpoints for CDS to preserve previous behavior
+	// CDS is always toServiceWaypoint=false. We do not yet support calling waypoints for CDS (DNS type)
+	return b.generate(svcEps, false)
 }
 
 // BuildClusterLoadAssignment converts the shards for this EndpointBuilder's Service
@@ -464,6 +496,13 @@ func (b *EndpointBuilder) BuildClusterLoadAssignment(endpointIndex *model.Endpoi
 		return true
 	})
 
+	// Check identities against the same live snapshot that produces these endpoints.
+	b.unknownIdentity = b.hasUnknownIdentity(svcEps)
+	if b.unknownIdentity {
+		// The caller will skip this resource; avoid building an assignment it will discard.
+		return buildEmptyClusterLoadAssignment(b.clusterName)
+	}
+
 	localityLbEndpoints := b.generate(svcEps, false)
 	if len(localityLbEndpoints) == 0 {
 		return buildEmptyClusterLoadAssignment(b.clusterName)
@@ -508,6 +547,35 @@ func (b *EndpointBuilder) BuildClusterLoadAssignment(endpointIndex *model.Endpoi
 	}
 	lbSettings.ApplyToLoadAssignment(l, wrappedLocalityLbEndpoints, b.locality, b.proxy.Labels, enableFailover)
 	return l
+}
+
+// HasUnknownIdentity reports whether the last BuildClusterLoadAssignment call
+// included an mTLS endpoint whose service account this push's CDS does not allow.
+func (b *EndpointBuilder) HasUnknownIdentity() bool {
+	return b.unknownIdentity
+}
+
+// hasUnknownIdentity reports whether an mTLS endpoint uses a service account that is
+// missing from this push's view of the service. CDS builds the cluster's allowed SANs
+// from that view, but EDS reads the live endpoint index. If endpoints changed identity
+// after the push started, sending them would fail certificate verification
+// (SAN matcher) until the next push, which is always a full push because the
+// service accounts changed.
+func (b *EndpointBuilder) hasUnknownIdentity(eps []*model.IstioEndpoint) bool {
+	if b.push == nil || b.service == nil {
+		return false
+	}
+	known := b.push.ServiceAccounts(b.service.Hostname, b.service.Attributes.Namespace)
+	if len(known) == 0 {
+		// CDS has no SAN restriction to violate.
+		return false
+	}
+	for _, ep := range eps {
+		if ep.TLSMode == model.IstioMutualTLSModeLabel && ep.ServiceAccount != "" && !slices.Contains(known, ep.ServiceAccount) {
+			return true
+		}
+	}
+	return false
 }
 
 // generate endpoints with applies weights, multi-network mapping and other filtering
@@ -797,27 +865,12 @@ func buildEnvoyLbEndpoint(b *EndpointBuilder, e *model.IstioEndpoint, mtlsEnable
 		meta = e.Metadata()
 	}
 
-	// detect if mTLS is possible for this endpoint, used later during ep filtering
-	// this must be done while converting IstioEndpoints because we still have workload labels
-	if !mtlsEnabled {
+	tunnel := useTunnel(b, e, toServiceWaypoint)
+	// Only direct mTLS endpoints need tlsMode; HBONE endpoints get a tunnel marker below.
+	if !mtlsEnabled || tunnel {
 		meta.TLSMode = ""
 	}
 	util.AppendLbEndpointMetadata(meta, ep.Metadata)
-
-	tunnel := supportTunnel(b, e)
-	// Only send HBONE if its necessary. If they support legacy mTLS and do not explicitly PreferHBONE, we will use legacy mTLS.
-	// However, waypoints (TrafficDirectionInboundVIP) do not support legacy mTLS, so do not allow opting out of that case.
-	supportsMtls := e.TLSMode == model.IstioMutualTLSModeLabel
-	if supportsMtls && !features.PreferHBONESend && b.dir != model.TrafficDirectionInboundVIP {
-		tunnel = false
-	}
-	if b.proxy.Metadata.DisableHBONESend {
-		tunnel = false
-	}
-	// Waypoints always use HBONE
-	if toServiceWaypoint {
-		tunnel = true
-	}
 
 	if tunnel {
 		// Currently, Envoy cannot support tunneling to multiple IP families.
@@ -860,14 +913,11 @@ func buildEnvoyLbEndpoint(b *EndpointBuilder, e *model.IstioEndpoint, mtlsEnable
 			Address: util.BuildInternalAddressWithIdentifier(innerAddressName, target),
 		}}
 		ep.Metadata.FilterMetadata[util.OriginalDstMetadataKey] = util.BuildTunnelMetadataStruct(address, port, waypoint)
-		if b.dir != model.TrafficDirectionInboundVIP {
-			// Add TLS metadata matcher to indicate we can use HBONE for this endpoint.
-			// We skip this for service waypoint, which doesn't need to dynamically match mTLS vs HBONE.
-			ep.Metadata.FilterMetadata[util.EnvoyTransportSocketMetadataKey] = &structpb.Struct{
-				Fields: map[string]*structpb.Value{
-					model.TunnelLabelShortName: {Kind: &structpb.Value_StringValue{StringValue: model.TunnelHTTP}},
-				},
-			}
+		// Mark HBONE endpoints so the cluster can select the appropriate transport.
+		ep.Metadata.FilterMetadata[util.EnvoyTransportSocketMetadataKey] = &structpb.Struct{
+			Fields: map[string]*structpb.Value{
+				model.TunnelLabelShortName: {Kind: &structpb.Value_StringValue{StringValue: model.TunnelHTTP}},
+			},
 		}
 	} else {
 		addr := util.BuildAddress(e.Addresses[0], e.EndpointPort)
@@ -904,6 +954,38 @@ func buildEnvoyLbEndpoint(b *EndpointBuilder, e *model.IstioEndpoint, mtlsEnable
 	return ep
 }
 
+func usesTunnel(lbEp *endpoint.LbEndpoint) bool {
+	if lbEp == nil || lbEp.Metadata == nil || lbEp.Metadata.FilterMetadata == nil {
+		return false
+	}
+	if t, exists := lbEp.Metadata.FilterMetadata[util.EnvoyTransportSocketMetadataKey]; exists && t != nil {
+		val, exists := t.GetFields()[model.TunnelLabelShortName]
+		return exists && val.GetStringValue() == model.TunnelHTTP
+	}
+	return false
+}
+
+func useTunnel(b *EndpointBuilder, e *model.IstioEndpoint, toWaypoint bool) bool {
+	// Only send HBONE if its necessary. If they support legacy mTLS and do not
+	// explicitly PreferHBONE, we will use legacy mTLS. However, waypoints
+	// (TrafficDirectionInboundVIP) do not support legacy mTLS, so do not allow
+	// opting out of that case.
+	if toWaypoint {
+		return true
+	}
+
+	if b.proxy.Metadata.DisableHBONESend {
+		return false
+	}
+
+	supportsMtls := e.TLSMode == model.IstioMutualTLSModeLabel
+	if supportsMtls && !features.PreferHBONESend && b.dir != model.TrafficDirectionInboundVIP {
+		return false
+	}
+
+	return supportTunnel(b, e)
+}
+
 func supportTunnel(b *EndpointBuilder, e *model.IstioEndpoint) bool {
 	if b.proxy.IsProxylessGrpc() {
 		// Proxyless client cannot handle tunneling, even if the server can
@@ -922,15 +1004,7 @@ func supportTunnel(b *EndpointBuilder, e *model.IstioEndpoint) bool {
 		return true
 	}
 
-	// Otherwise has ambient enabled. Note: this is a synthetic label, not existing in the real Pod.
-	// Check all addresses and return true if there is any IP address that supports tunneling when current endpoint has multiple addresses
-	for _, addr := range e.Addresses {
-		if b.push.SupportsTunnel(e.Network, addr) {
-			return true
-		}
-	}
-
-	return false
+	return e.CapturedByZtunnel
 }
 
 func getOutlierDetectionAndLoadBalancerSettings(

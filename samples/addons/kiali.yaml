@@ -7,12 +7,12 @@ metadata:
   namespace: "istio-system"
   labels:
     
-    helm.sh/chart: kiali-server-2.27.0
+    helm.sh/chart: kiali-server-2.34.1
     app: kiali
     app.kubernetes.io/name: kiali
     app.kubernetes.io/instance: kiali
-    version: "v2.27.0"
-    app.kubernetes.io/version: "v2.27.0"
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
     app.kubernetes.io/part-of: "kiali"
 ...
 ---
@@ -24,33 +24,33 @@ metadata:
   namespace: "istio-system"
   labels:
     
-    helm.sh/chart: kiali-server-2.27.0
+    helm.sh/chart: kiali-server-2.34.1
     app: kiali
     app.kubernetes.io/name: kiali
     app.kubernetes.io/instance: kiali
-    version: "v2.27.0"
-    app.kubernetes.io/version: "v2.27.0"
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
     app.kubernetes.io/part-of: "kiali"
 data:
   config.yaml: |
-    additional_display_details:
-    - annotation: kiali.io/api-spec
-      icon_annotation: kiali.io/api-type
-      title: API Documentation
+    ai:
+      chat:
+        enabled: false
+        providers: []
+      consumption:
+        allowed_users_dashboard: []
+        budgets: []
+        prices_config_map: ""
+      enabled: false
+      metrics: false
     auth:
-      openid: {}
       openshift:
         client_id_prefix: kiali
+        impersonation:
+          allowed_groups: []
+          allowed_users: []
+          enabled: false
       strategy: anonymous
-    chat_ai:
-      default_provider: ""
-      enabled: false
-      providers: []
-      store_config:
-        enabled: true
-        max_cache_memory_mb: 1024
-        reduce_threshold: 15
-        reduce_with_ai: false
     clustering:
       autodetect_secrets:
         enabled: true
@@ -81,7 +81,7 @@ data:
       image_name: quay.io/kiali/kiali
       image_pull_policy: IfNotPresent
       image_pull_secrets: []
-      image_version: v2.27
+      image_version: v2.34
       ingress:
         additional_labels: {}
         class_name: nginx
@@ -92,6 +92,7 @@ data:
       logger:
         log_format: text
         log_level: info
+        log_prometheus_queries: false
         sampler_rate: "1"
         time_field_format: 2006-01-02T15:04:05Z07:00
       namespace: istio-system
@@ -128,22 +129,18 @@ data:
       secret_name: kiali
       security_context: {}
       service_annotations: {}
+      service_labels: {}
       service_type: ""
       strategy: {}
       tls_config:
-        cipher_suites: []
-        max_version: ""
-        min_version: ""
         source: config
       tolerations: []
       topology_spread_constraints: []
-      version_label: v2.27.0
+      version_label: v2.34.1
       view_only_mode: false
     external_services:
       custom_dashboards:
         enabled: true
-      istio:
-        root_namespace: istio-system
       prometheus:
         enabled: true
       tracing:
@@ -152,24 +149,16 @@ data:
       cert_file: ""
       private_key_file: ""
     kiali_feature_flags:
-      custom_workload_types: []
       disabled_features: []
-      validations:
-        ignore:
-        - KIA1301
     login_token:
       signing_key: CHANGEME00000000
     server:
       observability:
         metrics:
           enabled: true
-          health_status:
-            enabled: false
-            max_consecutive_na: 3
           port: 9090
       port: 20001
       web_root: /kiali
-    skipResources: []
 ...
 ---
 # Source: kiali-server/templates/role.yaml
@@ -179,18 +168,17 @@ metadata:
   name: kiali
   labels:
     
-    helm.sh/chart: kiali-server-2.27.0
+    helm.sh/chart: kiali-server-2.34.1
     app: kiali
     app.kubernetes.io/name: kiali
     app.kubernetes.io/instance: kiali
-    version: "v2.27.0"
-    app.kubernetes.io/version: "v2.27.0"
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
     app.kubernetes.io/part-of: "kiali"
 rules:
 - apiGroups: [""]
   resources:
   - configmaps
-  - endpoints
   - pods/log
   verbs:
   - get
@@ -212,8 +200,7 @@ rules:
   - pods/portforward
   verbs:
   - create
-  - post
-- apiGroups: ["extensions", "apps"]
+- apiGroups: ["apps"]
   resources:
   - daemonsets
   - deployments
@@ -238,7 +225,6 @@ rules:
   - security.istio.io
   - extensions.istio.io
   - telemetry.istio.io
-  - gateway.networking.k8s.io
   - inference.networking.k8s.io
   resources: ["*"]
   verbs:
@@ -248,6 +234,37 @@ rules:
   - create
   - delete
   - patch
+- apiGroups: ["gateway.networking.k8s.io"]
+  resources:
+  - gateways
+  - grpcroutes
+  - httproutes
+  - referencegrants
+  verbs:
+  - get
+  - list
+  - watch
+  - create
+  - delete
+  - patch
+- apiGroups: ["gateway.networking.k8s.io"]
+  resources:
+  - tcproutes
+  - tlsroutes
+  - udproutes
+  verbs:
+  - get
+  - list
+  - watch
+  - delete
+  - patch
+- apiGroups: ["gateway.networking.k8s.io"]
+  resources:
+  - gatewayclasses
+  verbs:
+  - get
+  - list
+  - watch
 - apiGroups: ["apps.openshift.io"]
   resources:
   - deploymentconfigs
@@ -277,9 +294,7 @@ rules:
   resources:
   - mutatingwebhookconfigurations
   verbs:
-  - get
   - list
-  - watch
 ...
 ---
 # Source: kiali-server/templates/rolebinding.yaml
@@ -289,12 +304,12 @@ metadata:
   name: kiali
   labels:
     
-    helm.sh/chart: kiali-server-2.27.0
+    helm.sh/chart: kiali-server-2.34.1
     app: kiali
     app.kubernetes.io/name: kiali
     app.kubernetes.io/instance: kiali
-    version: "v2.27.0"
-    app.kubernetes.io/version: "v2.27.0"
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
     app.kubernetes.io/part-of: "kiali"
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -313,14 +328,13 @@ metadata:
   name: kiali
   namespace: "istio-system"
   labels:
-    
-    helm.sh/chart: kiali-server-2.27.0
     app: kiali
-    app.kubernetes.io/name: kiali
     app.kubernetes.io/instance: kiali
-    version: "v2.27.0"
-    app.kubernetes.io/version: "v2.27.0"
-    app.kubernetes.io/part-of: "kiali"
+    app.kubernetes.io/name: kiali
+    app.kubernetes.io/part-of: kiali
+    app.kubernetes.io/version: v2.34.1
+    helm.sh/chart: kiali-server-2.34.1
+    version: v2.34.1
   annotations:
 spec:
   ports:
@@ -345,12 +359,12 @@ metadata:
   namespace: "istio-system"
   labels:
     
-    helm.sh/chart: kiali-server-2.27.0
+    helm.sh/chart: kiali-server-2.34.1
     app: kiali
     app.kubernetes.io/name: kiali
     app.kubernetes.io/instance: kiali
-    version: "v2.27.0"
-    app.kubernetes.io/version: "v2.27.0"
+    version: "v2.34.1"
+    app.kubernetes.io/version: "v2.34.1"
     app.kubernetes.io/part-of: "kiali"
 spec:
   replicas: 1
@@ -368,16 +382,16 @@ spec:
       name: kiali
       labels:
         
-        helm.sh/chart: kiali-server-2.27.0
+        helm.sh/chart: kiali-server-2.34.1
         app: kiali
         app.kubernetes.io/name: kiali
         app.kubernetes.io/instance: kiali
-        version: "v2.27.0"
-        app.kubernetes.io/version: "v2.27.0"
+        version: "v2.34.1"
+        app.kubernetes.io/version: "v2.34.1"
         app.kubernetes.io/part-of: "kiali"
         sidecar.istio.io/inject: "false"
       annotations:
-        checksum/config: bcf35f4254febbc0f794011c1a10a0a559618926bf90e8cb6c37c7dd86b7b806
+        checksum/config: 94139fdaad2c818609981b3adea7433e321ddb8ae5c433e57aa3a685586e2c9d
         prometheus.io/scrape: "true"
         prometheus.io/port: "9090"
         prometheus.io/scheme: "http"
@@ -386,7 +400,7 @@ spec:
     spec:
       serviceAccountName: kiali
       containers:
-      - image: "quay.io/kiali/kiali:v2.27"
+      - image: "quay.io/kiali/kiali:v2.34"
         imagePullPolicy: "IfNotPresent"
         name: kiali
         command:

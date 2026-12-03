@@ -417,12 +417,12 @@ func InstallIstioWithRevision(t framework.TestContext, cs cluster.Cluster,
 		err := h.UpgradeChart(BaseReleaseName, filepath.Join(ManifestsChartPath, BaseChart),
 			IstioNamespace, overrideValuesFile, Timeout)
 		if err != nil {
-			t.Fatalf("failed to upgrade istio %s chart", BaseChart)
+			t.Fatalf("failed to upgrade istio %s chart: %v", BaseChart, err)
 		}
 	} else {
 		err := h.InstallChart(BaseReleaseName, baseChartPath, IstioNamespace, overrideValuesFile, Timeout, versionArgs)
 		if err != nil {
-			t.Fatalf("failed to upgrade istio %s chart", BaseChart)
+			t.Fatalf("failed to install istio %s chart: %v", BaseChart, err)
 		}
 	}
 
@@ -518,6 +518,27 @@ func VerifyPodReady(ctx framework.TestContext, cs cluster.Cluster, ns, label str
 	retry.UntilSuccessOrFail(ctx, func() error {
 		if _, err := kubetest.CheckPodsAreReady(kubetest.NewPodFetch(cs, ns, label)); err != nil {
 			return fmt.Errorf("%s pod is not ready: %v", label, err)
+		}
+		return nil
+	}, retry.Timeout(RetryTimeOut), retry.Delay(RetryDelay))
+}
+
+// VerifyDaemonSetRolledOut waits until every pod of the DaemonSet runs the latest spec and is available.
+func VerifyDaemonSetRolledOut(ctx framework.TestContext, cs cluster.Cluster, ns, name string) {
+	ctx.Helper()
+	retry.UntilSuccessOrFail(ctx, func() error {
+		ds, err := cs.Kube().AppsV1().DaemonSets(ns).Get(context.TODO(), name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		st := ds.Status
+		if st.ObservedGeneration < ds.Generation {
+			return fmt.Errorf("daemonset %s/%s generation %d not observed yet (%d)", ns, name, ds.Generation, st.ObservedGeneration)
+		}
+		if st.UpdatedNumberScheduled != st.DesiredNumberScheduled || st.NumberAvailable != st.DesiredNumberScheduled ||
+			st.NumberUnavailable != 0 {
+			return fmt.Errorf("daemonset %s/%s not rolled out: desired=%d updated=%d available=%d",
+				ns, name, st.DesiredNumberScheduled, st.UpdatedNumberScheduled, st.NumberAvailable)
 		}
 		return nil
 	}, retry.Timeout(RetryTimeOut), retry.Delay(RetryDelay))

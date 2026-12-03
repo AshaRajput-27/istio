@@ -62,6 +62,8 @@ func getTestFixureWithIptablesConfig(ctx context.Context, fakeDeps *dependencies
 	if err != nil {
 		panic("couldn't create mocked procfinder")
 	}
+	// the fake fs's netns fds can't be entered; ownership checks are tested separately
+	procFinder.netnsPodIPChecker = func(Netns, []netip.Addr) (bool, error) { return true, nil }
 
 	netServer := newNetServer(ztunnelServer, podNsMap, podIptC, procFinder)
 
@@ -289,7 +291,14 @@ func TestServerAddPodWithNoNetns(t *testing.T) {
 	podIP := netip.MustParseAddr("99.9.9.9")
 	podIPs := []netip.Addr{podIP}
 
-	err := netServer.AddPodToMesh(ctx, &corev1.Pod{ObjectMeta: podMeta}, podIPs, "")
+	pod := &corev1.Pod{
+		ObjectMeta: podMeta,
+		Status: corev1.PodStatus{
+			PodIP:  "99.9.9.9",
+			PodIPs: []corev1.PodIP{{IP: "99.9.9.9"}},
+		},
+	}
+	err := netServer.AddPodToMesh(ctx, pod, podIPs, "")
 	assert.NoError(t, err)
 	assert.Equal(t, ztunnelServer.addedPods.Load(), 1)
 }
@@ -346,6 +355,43 @@ func TestDoesntReturnRetryableErrorOnIptablesFail(t *testing.T) {
 	}
 }
 
+func TestReconcileEnrollmentReEnrollsPodWhoseNetnsWasReplaced(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	setupLogging()
+
+	pod := buildConvincingPod(false)
+	podUID := string(pod.UID)
+
+	podNsMap := newPodNetnsCache(openNsTestOverride)
+	fakeIptDeps := &dependencies.DependenciesStub{}
+	nlDeps := &fakeIptablesDeps{}
+	_, podIptC, _ := iptables.NewIptablesConfigurator(nil, nil, fakeIptDeps, fakeIptDeps, nlDeps)
+	ztunnelServer := &fakeZtunnel{}
+	finder := &fakePodNetnsFinder{inodes: map[types.UID]uint64{pod.UID: 1}}
+
+	netServer := newNetServer(ztunnelServer, podNsMap, podIptC, finder)
+	netServer.netnsRunner = func(fdable NetnsFd, toRun func() error) error { return toRun() }
+	netServer.Start(ctx)
+
+	podNsMap.UpsertPodCacheWithNetns(podUID, WorkloadInfo{Workload: podToWorkload(pod), Netns: newFakeNsInode(1, 1)})
+	assert.NoError(t, netServer.ReconcileEnrollment(ctx, []*corev1.Pod{pod}))
+	assert.Equal(t, 0, ztunnelServer.addedPods.Load())
+
+	finder.inodes[pod.UID] = 2
+	assert.NoError(t, netServer.ReconcileEnrollment(ctx, []*corev1.Pod{pod}))
+	assert.Equal(t, 1, ztunnelServer.addedPods.Load())
+	assert.Equal(t, uint64(2), podNsMap.Get(podUID).Inode())
+
+	assert.NoError(t, netServer.ReconcileEnrollment(ctx, []*corev1.Pod{pod}))
+	assert.Equal(t, 1, ztunnelServer.addedPods.Load())
+
+	cached := podNsMap.Get(podUID)
+	for _, netns := range finder.opened {
+		assert.Equal(t, netns != cached, netns.closed.Load())
+	}
+}
+
 func TestConstructInitialSnap(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -358,7 +404,13 @@ func TestConstructInitialSnap(t *testing.T) {
 		Namespace: "bar",
 		UID:       types.UID("863b91d4-4b68-4efa-917f-4b560e3e86aa"),
 	}
-	pod := &corev1.Pod{ObjectMeta: podMeta}
+	pod := &corev1.Pod{
+		ObjectMeta: podMeta,
+		Status: corev1.PodStatus{
+			PodIP:  "99.9.9.9",
+			PodIPs: []corev1.PodIP{{IP: "99.9.9.9"}},
+		},
+	}
 
 	err := netServer.ConstructInitialSnapshot([]*corev1.Pod{pod})
 	assert.NoError(t, err)
@@ -386,7 +438,13 @@ func TestConstructInitialSnapReconcilesPodsIfIptConfiguratorSupportsReconciliati
 		Namespace: "bar",
 		UID:       types.UID("863b91d4-4b68-4efa-917f-4b560e3e86aa"),
 	}
-	pod := &corev1.Pod{ObjectMeta: podMeta}
+	pod := &corev1.Pod{
+		ObjectMeta: podMeta,
+		Status: corev1.PodStatus{
+			PodIP:  "99.9.9.9",
+			PodIPs: []corev1.PodIP{{IP: "99.9.9.9"}},
+		},
+	}
 
 	err := netServer.ConstructInitialSnapshot([]*corev1.Pod{pod})
 	assert.NoError(t, err)
@@ -419,7 +477,13 @@ func TestConstructInitialSnapDoesNotReconcilePodIfIptablesReconciliationDisabled
 		Namespace: "bar",
 		UID:       types.UID("863b91d4-4b68-4efa-917f-4b560e3e86aa"),
 	}
-	pod := &corev1.Pod{ObjectMeta: podMeta}
+	pod := &corev1.Pod{
+		ObjectMeta: podMeta,
+		Status: corev1.PodStatus{
+			PodIP:  "99.9.9.9",
+			PodIPs: []corev1.PodIP{{IP: "99.9.9.9"}},
+		},
+	}
 
 	err := netServer.ConstructInitialSnapshot([]*corev1.Pod{pod})
 	assert.NoError(t, err)
@@ -452,7 +516,13 @@ func TestReconcilePodReturnsErrorIfNoNetnsFound(t *testing.T) {
 		Namespace: "bar",
 		UID:       types.UID("863b91d4-4b68-4efa-917f-4b560e3e86aa"),
 	}
-	pod := &corev1.Pod{ObjectMeta: podMeta}
+	pod := &corev1.Pod{
+		ObjectMeta: podMeta,
+		Status: corev1.PodStatus{
+			PodIP:  "99.9.9.9",
+			PodIPs: []corev1.PodIP{{IP: "99.9.9.9"}},
+		},
+	}
 
 	// make sure the uid was taken from cache
 	fixture.podNsMap.Take(string(pod.UID))
@@ -484,7 +554,13 @@ func TestReconcilePodReturnsNoErrorIfPodReconciles(t *testing.T) {
 		Namespace: "bar",
 		UID:       types.UID("863b91d4-4b68-4efa-917f-4b560e3e86aa"),
 	}
-	pod := &corev1.Pod{ObjectMeta: podMeta}
+	pod := &corev1.Pod{
+		ObjectMeta: podMeta,
+		Status: corev1.PodStatus{
+			PodIP:  "99.9.9.9",
+			PodIPs: []corev1.PodIP{{IP: "99.9.9.9"}},
+		},
+	}
 
 	// Pod is NOT in cache yet, as we haven't added it.
 	// But faked cache should find it via fakeProc anyway
@@ -602,6 +678,23 @@ func TestGetPodLevelOverrides(t *testing.T) {
 			assert.Equal(t, res, test.out, fmt.Sprintf("test '%s' failed", name))
 		})
 	}
+}
+
+func TestGetPodLevelOverridesKata(t *testing.T) {
+	originalRuntimeClassNames := KataRuntimeClassNames
+	KataRuntimeClassNames = parseKataRuntimeClassNames("kata")
+	t.Cleanup(func() {
+		KataRuntimeClassNames = originalRuntimeClassNames
+	})
+
+	runtimeClassName := "kata"
+	pod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			RuntimeClassName: &runtimeClassName,
+		},
+	}
+
+	assert.Equal(t, getPodLevelTrafficOverrides(pod).Kata, true)
 }
 
 // for tests that call `runtime.GC()` - we have no control over when the GC is actually scheduled,

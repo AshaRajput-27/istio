@@ -49,7 +49,7 @@ import (
 )
 
 func (a *index) buildGlobalCollections(
-	localCluster *multicluster.Cluster,
+	localCluster multicluster.ClusterCollections,
 	localAuthzPolicies krt.Collection[*securityclient.AuthorizationPolicy],
 	localPeerAuths krt.Collection[*securityclient.PeerAuthentication],
 	localGatewayClasses krt.Collection[*gatewayv1.GatewayClass],
@@ -63,37 +63,24 @@ func (a *index) buildGlobalCollections(
 	opts krt.OptionsBuilder,
 ) {
 	LocalPods := localCluster.Pods()
-	LocalServices := localCluster.Services()
 	LocalNamespaces := localCluster.Namespaces()
 	LocalNodes := localCluster.Nodes()
 	LocalGateways := localCluster.Gateways()
 
 	LocalMeshConfig := options.MeshConfig
-	// These first collections can't be merged since the Kubernetes APIs don't have enough room
-	// for e.g. duplicate IPs, etc. So we keep around collections of collections and indexes per cluster.
-	GlobalServices := multicluster.NestedCollectionFromLocalAndRemote(
-		a.mcController,
-		LocalServices,
-		func(_ krt.HandlerContext, c *multicluster.Cluster) *krt.Collection[*v1.Service] {
-			return ptr.Of(c.Services())
-		},
-		"Services",
-		opts,
-	)
-	serviceInformersByCluster := multicluster.NestedCollectionIndexByCluster(GlobalServices)
 
 	LocalGatewaysWithCluster := krt.MapCollection(LocalGateways, func(obj *gatewayv1.Gateway) krt.ObjectWithCluster[*gatewayv1.Gateway] {
 		return krt.ObjectWithCluster[*gatewayv1.Gateway]{
-			ClusterID: localCluster.ID,
+			ClusterID: localCluster.ID(),
 			Object:    &obj,
 		}
 	}, opts.WithName("LocalGatewaysWithCluster")...)
 	GlobalGatewaysWithCluster := multicluster.NestedCollectionFromLocalAndRemote(
 		a.mcController,
 		LocalGatewaysWithCluster,
-		func(ctx krt.HandlerContext, c *multicluster.Cluster) *krt.Collection[krt.ObjectWithCluster[*gatewayv1.Gateway]] {
-			if !kube.WaitForCacheSync(fmt.Sprintf("ambient/informer/gateways[%s]", c.ID), a.stop, c.Gateways().HasSynced) {
-				log.Warnf("Failed to sync gateways informer for cluster %s", c.ID)
+		func(ctx krt.HandlerContext, c multicluster.ClusterCollections) *krt.Collection[krt.ObjectWithCluster[*gatewayv1.Gateway]] {
+			if !kube.WaitForCacheSync(fmt.Sprintf("ambient/informer/gateways[%s]", c.ID()), a.stop, c.Gateways().HasSynced) {
+				log.Warnf("Failed to sync gateways informer for cluster %s", c.ID())
 				return nil
 			}
 
@@ -101,57 +88,22 @@ func (a *index) buildGlobalCollections(
 			// stop is being used to shutdown the collection (it should always be the cluster stop, NEVER
 			// the top-level stop associated with the ambient controller)
 			opts := []krt.CollectionOption{
-				krt.WithName(fmt.Sprintf("ambient/GatewaysWithCluster[%s]", c.ID)),
+				krt.WithName(fmt.Sprintf("ambient/GatewaysWithCluster[%s]", c.ID())),
 				krt.WithDebugging(opts.Debugger()),
 				krt.WithStop(c.GetStop()),
+				krt.WithMetadata(c.Metadata()),
 			}
 			return ptr.Of(krt.MapCollection(c.Gateways(), func(obj *gatewayv1.Gateway) krt.ObjectWithCluster[*gatewayv1.Gateway] {
 				return krt.ObjectWithCluster[*gatewayv1.Gateway]{
-					ClusterID: c.ID,
+					ClusterID: c.ID(),
 					Object:    &obj,
 				}
 			}, opts...))
-		}, "GatewaysWithCluster", opts)
+		}, "GatewaysWithCluster", opts,
+	)
 
 	globalGatewaysByCluster := multicluster.NestedCollectionIndexByCluster(GlobalGatewaysWithCluster)
 
-	GlobalNamespaces := multicluster.NestedCollectionFromLocalAndRemote(
-		a.mcController,
-		LocalNamespaces,
-		func(_ krt.HandlerContext, c *multicluster.Cluster) *krt.Collection[*v1.Namespace] {
-			return ptr.Of(c.Namespaces())
-		},
-		"Namespaces",
-		opts,
-	)
-	namespaceInformersByCluster := multicluster.NestedCollectionIndexByCluster(GlobalNamespaces)
-
-	LocalNodesWithCluster := krt.MapCollection(LocalNodes, func(obj *v1.Node) krt.ObjectWithCluster[*v1.Node] {
-		return krt.ObjectWithCluster[*v1.Node]{
-			ClusterID: localCluster.ID,
-			Object:    &obj,
-		}
-	}, opts.WithName("LocalNodesWithCluster")...)
-	GlobalNodesWithCluster := multicluster.NestedCollectionFromLocalAndRemote(
-		a.mcController,
-		LocalNodesWithCluster,
-		func(ctx krt.HandlerContext, c *multicluster.Cluster) *krt.Collection[krt.ObjectWithCluster[*v1.Node]] {
-			if !kube.WaitForCacheSync(fmt.Sprintf("ambient/informer/nodes[%s]", c.ID), a.stop, c.Nodes().HasSynced) {
-				log.Warnf("Failed to sync nodes informer for cluster %s", c.ID)
-				return nil
-			}
-			opts := []krt.CollectionOption{
-				krt.WithName(fmt.Sprintf("ambient/NodesWithCluster[%s]", c.ID)),
-				krt.WithDebugging(opts.Debugger()),
-				krt.WithStop(c.GetStop()),
-			}
-			return ptr.Of(krt.MapCollection(c.Nodes(), func(obj *v1.Node) krt.ObjectWithCluster[*v1.Node] {
-				return krt.ObjectWithCluster[*v1.Node]{
-					ClusterID: c.ID,
-					Object:    &obj,
-				}
-			}, opts...))
-		}, "NodesWithCluster", opts)
 	// Set up collections for remote clusters
 	GlobalNetworks := buildGlobalNetworkCollections(
 		a.mcController,
@@ -192,10 +144,11 @@ func (a *index) buildGlobalCollections(
 		LocalWaypoints,
 		opts,
 	)
+	authPoliciesByNs := selectingWorkloadAuthzByNs(AuthorizationPolicies)
 	LocalServiceEntryVisibility := model.ServiceEntryVisibilityCollection(LocalMeshConfig.AsCollection(), opts)
 
 	LocalWorkloadServices := builder.ServicesCollection(
-		localCluster.ID,
+		localCluster.ID(),
 		localCluster.Services(),
 		localServiceEntries,
 		LocalWaypoints,
@@ -207,9 +160,9 @@ func (a *index) buildGlobalCollections(
 	)
 	// All of this is local only, but we need to do it here so we don't have to rebuild collections in ambientindex
 	if features.EnableAmbientStatus {
-		serviceEntriesWriter := kclient.NewWriteClient[*networkingclient.ServiceEntry](localCluster.Client)
-		servicesWriter := kclient.NewWriteClient[*v1.Service](localCluster.Client)
-		authorizationPoliciesWriter := kclient.NewWriteClient[*securityclient.AuthorizationPolicy](localCluster.Client)
+		serviceEntriesWriter := kclient.NewWriteClient[*networkingclient.ServiceEntry](localCluster.Client())
+		servicesWriter := kclient.NewWriteClient[*v1.Service](localCluster.Client())
+		authorizationPoliciesWriter := kclient.NewWriteClient[*securityclient.AuthorizationPolicy](localCluster.Client())
 
 		WaypointPolicyStatus := WaypointPolicyStatusCollection(
 			localAuthzPolicies,
@@ -224,7 +177,7 @@ func (a *index) buildGlobalCollections(
 		)
 		statusQueue := statusqueue.NewQueue(options.StatusNotifier)
 		statusqueue.Register(statusQueue, "istio-ambient-service", LocalWorkloadServices,
-			func(info model.ServiceInfo) (kclient.Patcher, map[string]model.Condition) {
+			func(info *model.ServiceInfo) (kclient.Patcher, map[string]model.Condition) {
 				// Since we have 1 collection for multiple types, we need to split these out
 				if info.Source.Kind == kind.ServiceEntry {
 					return kclient.ToPatcher(serviceEntriesWriter), getConditions(info.Source.NamespacedName, localServiceEntryInformers)
@@ -248,12 +201,8 @@ func (a *index) buildGlobalCollections(
 		LocalWaypoints,
 		a.mcController,
 		localServiceEntries,
-		GlobalServices,
-		serviceInformersByCluster,
 		GlobalWaypoints,
 		WaypointsByCluster,
-		GlobalNamespaces,
-		namespaceInformersByCluster,
 		LocalMeshConfig,
 		GlobalNetworks,
 		options.DomainSuffix,
@@ -262,13 +211,15 @@ func (a *index) buildGlobalCollections(
 
 	GlobalMergedWorkloadServicesWithCluster := krt.NestedJoinWithMergeCollection(
 		GlobalWorkloadServicesWithCluster,
-		mergeServiceInfosWithCluster(localCluster.ID),
+		mergeServiceInfosWithCluster(localCluster.ID()),
 		opts.WithName("GlobalMergedServiceInfosWithCluster")...,
 	)
 
 	GlobalMergedWorkloadServices := krt.MapCollection(
 		GlobalMergedWorkloadServicesWithCluster,
-		unwrapObjectWithCluster,
+		func(obj krt.ObjectWithCluster[model.ServiceInfo]) *model.ServiceInfo {
+			return obj.Object
+		},
 		opts.WithName("GlobalMergedServiceInfos")...,
 	)
 
@@ -285,9 +236,10 @@ func (a *index) buildGlobalCollections(
 		LocalNodes,
 		opts.WithName("LocalNodeLocality")...,
 	)
-	GlobalNodeLocality := GlobalNodesCollection(GlobalNodesWithCluster, opts.WithName("GlobalNodeLocalityWithCluster")...)
+	GlobalNodeLocality := GlobalNodesCollection(localCluster, LocalNodeLocality, a.mcController, opts)
 	GlobalNodeLocalityByCluster := multicluster.NestedCollectionIndexByCluster(GlobalNodeLocality)
 
+	localPeerAuthsByNs := krt.NewNamespaceIndex(localPeerAuths)
 	GlobalWorkloads := MergedGlobalWorkloadsCollection(
 		localCluster,
 		LocalWaypoints,
@@ -298,8 +250,8 @@ func (a *index) buildGlobalCollections(
 		GlobalNodeLocality,
 		GlobalNodeLocalityByCluster,
 		options.MeshConfig,
-		AuthorizationPolicies,
-		localPeerAuths,
+		authPoliciesByNs,
+		localPeerAuthsByNs,
 		GlobalWaypoints,
 		WaypointsByCluster,
 		LocalWorkloadServices,
@@ -312,9 +264,9 @@ func (a *index) buildGlobalCollections(
 		opts,
 	)
 	if features.EnableAmbientStatus {
-		workloadEntriesWriter := kclient.NewWriteClient[*networkingclient.WorkloadEntry](localCluster.Client)
+		workloadEntriesWriter := kclient.NewWriteClient[*networkingclient.WorkloadEntry](localCluster.Client())
 		statusqueue.Register(a.statusQueue, "istio-ambient-workloadentry", GlobalWorkloads,
-			func(info model.WorkloadInfo) (kclient.Patcher, map[string]model.Condition) {
+			func(info *model.WorkloadInfo) (kclient.Patcher, map[string]model.Condition) {
 				if info.Source.Kind != kind.WorkloadEntry {
 					return nil, nil
 				}
@@ -322,14 +274,14 @@ func (a *index) buildGlobalCollections(
 			})
 	}
 
-	GlobalWorkloadServiceIndex := krt.NewIndex[string, model.WorkloadInfo](GlobalWorkloads, "service", func(o model.WorkloadInfo) []string {
+	GlobalWorkloadServiceIndex := krt.NewIndex(GlobalWorkloads, "service", func(o *model.WorkloadInfo) []string {
 		return maps.Keys(o.Workload.Services)
 	})
 
 	// This allows us to find all the workloads that correspond to a service, network pair.
 	// This will allow us to build coalesced workloads that represent all the workloads in a remote network,
 	// for a given service. This helps reduce the number of XDS objects we to proxies.
-	workloadNetworkServiceIndex := krt.NewIndex[string, model.WorkloadInfo](GlobalWorkloads, "network;service", func(o model.WorkloadInfo) []string {
+	workloadNetworkServiceIndex := krt.NewIndex(GlobalWorkloads, "network;service", func(o *model.WorkloadInfo) []string {
 		res := make([]string, 0, len(o.Workload.Services))
 		for svc := range o.Workload.Services {
 			res = append(res, strings.Join([]string{o.Workload.Network, svc}, ";"))
@@ -337,11 +289,11 @@ func (a *index) buildGlobalCollections(
 		return res
 	})
 
-	coalescedWorkloads := krt.NewManyCollection(
+	coalescedWorkloads := krt.NewPointerCollection(
 		workloadNetworkServiceIndex.AsCollection(
 			opts.WithName("workloadNetworkServiceIndex")...,
 		),
-		func(ctx krt.HandlerContext, i krt.IndexObject[string, model.WorkloadInfo]) []model.WorkloadInfo {
+		func(ctx krt.HandlerContext, i krt.IndexObject[string, *model.WorkloadInfo]) *model.WorkloadInfo {
 			parts := strings.Split(i.Key, ";")
 			if len(parts) != 2 {
 				log.Errorf("Invalid key %s for SplitHorizonWorkloads, expected <network>;<service>", i.Key)
@@ -357,11 +309,11 @@ func (a *index) buildGlobalCollections(
 			svcName := parts[1]
 			svc := krt.FetchOne(ctx, GlobalMergedWorkloadServices, krt.FilterKey(svcName))
 
-			if svc == nil {
+			if svc == nil || *svc == nil {
 				log.Errorf("Failed to find service %s to coalesce workloads", svcName)
 				return nil
 			}
-			if svc.Scope != model.Global {
+			if (*svc).Scope != model.Global {
 				return nil
 			}
 
@@ -388,40 +340,39 @@ func (a *index) buildGlobalCollections(
 				log.Warnf("Multiple gateways found for network %s, using the first one", networkID)
 			}
 			gw := gws[0]
-			wi := a.createSplitHorizonWorkload(svcName, svc.Service, &gw, capacity, meshCfg)
-			return []model.WorkloadInfo{wi}
+			return a.createSplitHorizonWorkload(svcName, (*svc).Service, &gw, capacity, meshCfg)
 		}, opts.WithName("CoalesedWorkloads")...,
 	)
-	networkLocalWorkloads := krt.NewCollection(GlobalWorkloads, func(ctx krt.HandlerContext, wi model.WorkloadInfo) *model.WorkloadInfo {
+	networkLocalWorkloads := krt.NewPointerCollection(GlobalWorkloads, func(ctx krt.HandlerContext, wi *model.WorkloadInfo) *model.WorkloadInfo {
 		if strings.HasPrefix(wi.Workload.Uid, "NetworkGateway/") {
-			return &wi
+			return wi
 		}
 		if wi.Workload.Network != GlobalNetworks.FetchLocalNetworkID(ctx).String() {
 			return nil
 		}
-		return &wi
+		return wi
 	}, opts.WithName("NetworkLocalWorkloads")...)
 
 	SplitHorizonWorkloads := krt.JoinCollection(
-		[]krt.Collection[model.WorkloadInfo]{
+		[]krt.Collection[*model.WorkloadInfo]{
 			coalescedWorkloads,
 			networkLocalWorkloads,
 		},
 		opts.WithName("SplitHorizonWorkloads")...,
 	)
 	SplitHorizonWorkloads.RegisterBatch(krt.BatchedEventFilter(
-		func(a model.WorkloadInfo) *workloadapi.Workload {
+		func(a *model.WorkloadInfo) *workloadapi.Workload {
 			// Only trigger push if the XDS object changed; the rest is just for computation of others
 			return a.Workload
 		},
-		PushXdsAddress(a.XDSUpdater, model.WorkloadInfo.ResourceName, model.WorkloadInfo.WaypointRef),
+		PushXdsAddress(a.XDSUpdater, (*model.WorkloadInfo).ResourceName, (*model.WorkloadInfo).WaypointRef),
 	), false)
 
-	SplitHorizonWorkloadAddressIndex := krt.NewIndex[networkAddress, model.WorkloadInfo](SplitHorizonWorkloads, "networkAddress", networkAddressFromWorkload)
-	SplitHorizonWorkloadServiceIndex := krt.NewIndex[string, model.WorkloadInfo](SplitHorizonWorkloads, "service", func(o model.WorkloadInfo) []string {
+	SplitHorizonWorkloadAddressIndex := krt.NewIndex(SplitHorizonWorkloads, "networkAddress", networkAddressFromWorkload)
+	SplitHorizonWorkloadServiceIndex := krt.NewIndex(SplitHorizonWorkloads, "service", func(o *model.WorkloadInfo) []string {
 		return maps.Keys(o.Workload.Services)
 	})
-	SplitHorizonWorkloadWaypointIndexHostname := krt.NewIndex(SplitHorizonWorkloads, "namespaceHostname", func(w model.WorkloadInfo) []NamespaceHostname {
+	SplitHorizonWorkloadWaypointIndexHostname := krt.NewIndex(SplitHorizonWorkloads, "namespaceHostname", func(w *model.WorkloadInfo) []NamespaceHostname {
 		// Filter out waypoints.
 		if w.Labels[label.GatewayManaged.Name] == constants.ManagedGatewayMeshControllerLabel {
 			return nil
@@ -440,7 +391,7 @@ func (a *index) buildGlobalCollections(
 			Hostname:  waypointAddress.Hostname,
 		}}
 	})
-	SplitHorizonWorkloadWaypointIndexIP := krt.NewIndex(SplitHorizonWorkloads, "waypointIp", func(w model.WorkloadInfo) []networkAddress {
+	SplitHorizonWorkloadWaypointIndexIP := krt.NewIndex(SplitHorizonWorkloads, "waypointIp", func(w *model.WorkloadInfo) []networkAddress {
 		// Filter out waypoints.
 		if w.Labels[label.GatewayManaged.Name] == constants.ManagedGatewayMeshControllerLabel {
 			return nil
@@ -463,16 +414,16 @@ func (a *index) buildGlobalCollections(
 		return []networkAddress{netaddr}
 	})
 
-	SplitHorizonServices := krt.NewCollection(
+	SplitHorizonServices := krt.NewPointerCollection(
 		GlobalMergedWorkloadServices,
-		func(ctx krt.HandlerContext, svc model.ServiceInfo) *model.ServiceInfo {
+		func(ctx krt.HandlerContext, svc *model.ServiceInfo) *model.ServiceInfo {
 			if svc.Scope != model.Global {
-				return &svc
+				return svc
 			}
 
 			wls := GlobalWorkloadServiceIndex.Fetch(ctx, svc.ResourceName())
 			if len(wls) == 0 {
-				return &svc
+				return svc
 			}
 
 			// Since we merge the workloads in the remote cluster, we need to input the
@@ -492,7 +443,7 @@ func (a *index) buildGlobalCollections(
 				sans.Insert(spiffe.MustGenSpiffeURI(meshCfg.MeshConfig, wl.Workload.Namespace, wl.Workload.ServiceAccount))
 			}
 			if sans.IsEmpty() {
-				return &svc
+				return svc
 			}
 			sans = sans.Union(sets.New(svc.Service.SubjectAltNames...))
 
@@ -507,23 +458,24 @@ func (a *index) buildGlobalCollections(
 				DNSConnectStrategy: svc.DNSConnectStrategy,
 			}
 			newSvcInfo.Service.SubjectAltNames = sans.UnsortedList()
-			return precomputeServicePtr(newSvcInfo)
+			return precomputeService(newSvcInfo)
 		},
-		opts.WithName("SplitHorizonServices")...)
+		opts.WithName("SplitHorizonServices")...,
+	)
 
 	SplitHorizonServices.RegisterBatch(krt.BatchedEventFilter(
-		func(a model.ServiceInfo) *model.XDSServiceInfo {
+		func(a *model.ServiceInfo) *model.XDSServiceInfo {
 			// Only trigger push if the XDS object changed; the rest is just for computation of others
 			return &model.XDSServiceInfo{
 				Service:            a.Service,
 				DNSConnectStrategy: a.DNSConnectStrategy,
 			}
 		},
-		PushXdsAddress(a.XDSUpdater, model.ServiceInfo.ResourceName, model.ServiceInfo.WaypointRef),
+		PushXdsAddress(a.XDSUpdater, (*model.ServiceInfo).ResourceName, (*model.ServiceInfo).WaypointRef),
 	), false)
 
-	SplitHorizonServiceAddressIndex := krt.NewIndex[networkAddress, model.ServiceInfo](SplitHorizonServices, "serviceAddress", networkAddressFromService)
-	SplitHorizonServiceInfosByOwningWaypointHostname := krt.NewIndex(SplitHorizonServices, "namespaceHostname", func(s model.ServiceInfo) []NamespaceHostname {
+	SplitHorizonServiceAddressIndex := krt.NewIndex(SplitHorizonServices, "serviceAddress", networkAddressFromService)
+	SplitHorizonServiceInfosByOwningWaypointHostname := krt.NewIndex(SplitHorizonServices, "namespaceHostname", func(s *model.ServiceInfo) []NamespaceHostname {
 		// Filter out waypoint services
 		// TODO: we are looking at the *selector* -- we should be looking the labels themselves or something equivalent.
 		if s.LabelSelector.Labels[label.GatewayManaged.Name] == constants.ManagedGatewayMeshControllerLabel {
@@ -531,7 +483,7 @@ func (a *index) buildGlobalCollections(
 		}
 		return serviceOwningWaypointHostnames(s)
 	})
-	SplitHorizonServiceInfosByOwningWaypointIP := krt.NewIndex(SplitHorizonServices, "owningWaypointIp", func(s model.ServiceInfo) []networkAddress {
+	SplitHorizonServiceInfosByOwningWaypointIP := krt.NewIndex(SplitHorizonServices, "owningWaypointIp", func(s *model.ServiceInfo) []networkAddress {
 		// Filter out waypoint services
 		if s.LabelSelector.Labels[label.GatewayManaged.Name] == constants.ManagedGatewayMeshControllerLabel {
 			return nil
@@ -612,9 +564,10 @@ func mergeServiceInfosWithCluster(
 		// Precompute the svc info here
 		if svcInfosLen == 1 {
 			obj := serviceInfos[0]
+			merged := *obj.Object
 			return &krt.ObjectWithCluster[model.ServiceInfo]{
 				ClusterID: obj.ClusterID,
-				Object:    precomputeServicePtr(obj.Object),
+				Object:    precomputeService(&merged),
 			}
 		}
 
@@ -638,9 +591,10 @@ func mergeServiceInfosWithCluster(
 				return nil
 			}
 			// otherwise, skip merging
+			merged := *base.Object
 			return &krt.ObjectWithCluster[model.ServiceInfo]{
 				ClusterID: base.ClusterID,
-				Object:    precomputeServicePtr(base.Object),
+				Object:    precomputeService(&merged),
 			}
 		}
 
@@ -676,8 +630,9 @@ func mergeServiceInfosWithCluster(
 			}
 		}
 
-		// Prevent modifying the underlying workloadapi.Service
-		base.Object.Service = protomarshal.Clone(base.Object.Service)
+		// Never modify a ServiceInfo published by an input collection.
+		merged := *base.Object
+		merged.Service = protomarshal.Clone(base.Object.Service)
 
 		// TODO: Do we need to merge anything else?
 
@@ -685,7 +640,7 @@ func mergeServiceInfosWithCluster(
 		orderedVips := slices.SortBy(vips.UnsortedList(), func(a simpleNetworkAddress) string {
 			return a.network + "/" + a.ip.String()
 		})
-		base.Object.Service.Addresses = slices.Map(orderedVips, func(a simpleNetworkAddress) *workloadapi.NetworkAddress {
+		merged.Service.Addresses = slices.Map(orderedVips, func(a simpleNetworkAddress) *workloadapi.NetworkAddress {
 			na := &workloadapi.NetworkAddress{
 				Network: a.network,
 				Address: a.ip.Addr().AsSlice(),
@@ -695,12 +650,12 @@ func mergeServiceInfosWithCluster(
 			}
 			return na
 		})
-		base.Object.Service.SubjectAltNames = sans.UnsortedList()
+		merged.Service.SubjectAltNames = sans.UnsortedList()
 
 		// Remember, we have to re-precompute the serviceinfo since we changed it
 		return &krt.ObjectWithCluster[model.ServiceInfo]{
 			ClusterID: base.ClusterID,
-			Object:    precomputeServicePtr(base.Object),
+			Object:    precomputeService(&merged),
 		}
 	}
 }
@@ -746,9 +701,15 @@ func wrapObjectWithCluster[T any](clusterID cluster.ID) func(obj T) krt.ObjectWi
 	}
 }
 
+func wrapPointerObjectWithCluster[T any](clusterID cluster.ID) func(obj *T) krt.ObjectWithCluster[T] {
+	return func(obj *T) krt.ObjectWithCluster[T] {
+		return krt.ObjectWithCluster[T]{ClusterID: clusterID, Object: obj}
+	}
+}
+
 func (a *index) createSplitHorizonWorkload(
 	svcNamespacedName string, svc *workloadapi.Service, networkGateway *NetworkGateway, capacity uint32, meshCfg *MeshConfig,
-) model.WorkloadInfo {
+) *model.WorkloadInfo {
 	hboneMtlsPort := networkGateway.HBONEPort
 	if hboneMtlsPort == 0 {
 		hboneMtlsPort = 15008
@@ -793,7 +754,7 @@ func (a *index) createSplitHorizonWorkload(
 		}
 	}
 
-	wi := model.WorkloadInfo{
+	wi := &model.WorkloadInfo{
 		Workload: &wl,
 		Source:   model.TypedObject{Kind: kind.KubernetesGateway},
 		Labels:   labelutil.AugmentLabels(nil, networkGateway.Cluster, "", "", networkGateway.Network),

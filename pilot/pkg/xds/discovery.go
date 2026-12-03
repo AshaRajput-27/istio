@@ -59,6 +59,31 @@ type DebounceOptions struct {
 
 	// enableEDSDebounce indicates whether EDS pushes should be debounced.
 	enableEDSDebounce bool
+
+	// enableWDSDebounce indicates whether WDS pushes should be debounced.
+	enableWDSDebounce bool
+}
+
+func (o DebounceOptions) shouldDebounce(req *model.PushRequest) bool {
+	if req.Forced || len(req.ConfigsUpdated) == 0 {
+		return true
+	}
+	for cfg := range req.ConfigsUpdated {
+		switch cfg.Kind {
+		case kind.Endpoints:
+			if o.enableEDSDebounce {
+				return true
+			}
+		case kind.Address:
+			if o.enableWDSDebounce {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	// Every updated kind permits bypassing debounce.
+	return false
 }
 
 // DiscoveryServer is Pilot's gRPC implementation for Envoy's xds APIs
@@ -104,8 +129,9 @@ type DiscoveryServer struct {
 	// debugHandlers is the list of all the supported debug handlers.
 	debugHandlers map[string]string
 
-	// adsClients reflect active gRPC channels, for both ADS and EDS.
-	adsClients      map[string]*Connection
+	// adsClients tracks active gRPC channels by primary proxy IP and connection ID.
+	adsClients      map[string]map[string]*Connection
+	numAdsClients   int
 	adsClientsMutex sync.RWMutex
 
 	// Authenticators for XDS requests. Should be same/subset of the CA authenticators.
@@ -156,12 +182,13 @@ func NewDiscoveryServer(env *model.Environment, clusterAliases map[string]string
 		pushChannel:         make(chan *model.PushRequest, 10),
 		pushQueue:           NewPushQueue(),
 		debugHandlers:       map[string]string{},
-		adsClients:          map[string]*Connection{},
+		adsClients:          map[string]map[string]*Connection{},
 		krtDebugger:         debugger,
 		DebounceOptions: DebounceOptions{
 			DebounceAfter:     features.DebounceAfter,
 			debounceMax:       features.DebounceMax,
 			enableEDSDebounce: features.EnableEDSDebounce,
+			enableWDSDebounce: features.EnableWDSDebounce,
 		},
 		Cache:              env.Cache,
 		DiscoveryStartTime: processStartTime,
@@ -195,7 +222,8 @@ func (s *DiscoveryServer) initJwksResolver() {
 	}
 	s.JwtKeyResolver = model.NewJwksResolver(
 		model.JwtPubKeyEvictionDuration, model.JwtPubKeyRefreshInterval,
-		model.JwtPubKeyRefreshIntervalOnFailure, model.JwtPubKeyRetryInterval)
+		model.JwtPubKeyRefreshIntervalOnFailure, model.JwtPubKeyRetryInterval,
+	)
 
 	// Flush cached discovery responses when detecting jwt public key change.
 	s.JwtKeyResolver.PushFunc = func() {
@@ -284,8 +312,17 @@ func (s *DiscoveryServer) dropCacheForRequest(req *model.PushRequest) {
 	}
 }
 
-// Push is called to push changes on config updates using ADS.
-func (s *DiscoveryServer) Push(req *model.PushRequest) {
+// Push is called to push changes on config updates using ADS. When
+// initializePushContext is false will reuse the current push context
+// instead of initializing a new one.
+func (s *DiscoveryServer) Push(req *model.PushRequest, initializePushContext bool) {
+	if !initializePushContext {
+		req.Push = s.globalPushContext()
+		s.dropCacheForRequest(req)
+		s.AdsPushAll(req)
+		return
+	}
+
 	// Reset the status during the push.
 	oldPushContext := s.globalPushContext()
 	if oldPushContext != nil {
@@ -352,7 +389,10 @@ func (s *DiscoveryServer) handleUpdates(stopCh <-chan struct{}) {
 }
 
 // The debounce helper function is implemented to enable mocking
-func debounce(ch chan *model.PushRequest, stopCh <-chan struct{}, opts DebounceOptions, pushFn func(req *model.PushRequest), updateSent *atomic.Int64) {
+func debounce(
+	ch chan *model.PushRequest, stopCh <-chan struct{}, opts DebounceOptions,
+	pushFn func(req *model.PushRequest, initializePushContext bool), updateSent *atomic.Int64,
+) {
 	var timeChan <-chan time.Time
 	var startDebounce time.Time
 	var lastConfigUpdateTime time.Time
@@ -367,7 +407,7 @@ func debounce(ch chan *model.PushRequest, stopCh <-chan struct{}, opts DebounceO
 	freeCh := make(chan struct{}, 1)
 
 	push := func(req *model.PushRequest, debouncedEvents int, startDebounce time.Time) {
-		pushFn(req)
+		pushFn(req, true)
 		updateSent.Add(int64(debouncedEvents))
 		debounceTime.Record(time.Since(startDebounce).Seconds())
 		freeCh <- struct{}{}
@@ -409,10 +449,10 @@ func debounce(ch chan *model.PushRequest, stopCh <-chan struct{}, opts DebounceO
 			if len(r.Reason) == 0 {
 				r.Reason = model.NewReasonStats(model.UnknownTrigger)
 			}
-			if !opts.enableEDSDebounce && model.OnlyHasConfigsOfKind(r.ConfigsUpdated, kind.Endpoints) {
-				// trigger push now, just for EDS
+			if !opts.shouldDebounce(r) {
+				// Trigger EDS and/or WDS pushes immediately, reusing the current push context.
 				go func(req *model.PushRequest) {
-					pushFn(req)
+					pushFn(req, false)
 					updateSent.Inc()
 				}(r)
 				continue
@@ -558,19 +598,7 @@ func (s *DiscoveryServer) Shutdown() {
 // but care should be taken with the underlying objects (ie model.Proxy) to ensure proper locking.
 // This method returns only fully initialized connections; for all connections, use AllClients
 func (s *DiscoveryServer) Clients() []*Connection {
-	s.adsClientsMutex.RLock()
-	defer s.adsClientsMutex.RUnlock()
-	clients := make([]*Connection, 0, len(s.adsClients))
-	for _, con := range s.adsClients {
-		select {
-		case <-con.InitializedCh():
-		default:
-			// Initialization not complete, skip
-			continue
-		}
-		clients = append(clients, con)
-	}
-	return clients
+	return s.clients(false)
 }
 
 // SortedClients returns all currently connected clients in an ordered manner.
@@ -592,9 +620,26 @@ func (s *DiscoveryServer) SortedClients() []*Connection {
 // AllClients returns all connected clients, per Clients, but additionally includes uninitialized connections
 // Warning: callers must take care not to rely on the con.proxy field being set
 func (s *DiscoveryServer) AllClients() []*Connection {
+	return s.clients(true)
+}
+
+func (s *DiscoveryServer) clients(includeUninitialized bool) []*Connection {
 	s.adsClientsMutex.RLock()
 	defer s.adsClientsMutex.RUnlock()
-	return maps.Values(s.adsClients)
+	clients := make([]*Connection, 0, s.numAdsClients)
+	for _, connections := range s.adsClients {
+		for _, con := range connections {
+			if !includeUninitialized {
+				select {
+				case <-con.InitializedCh():
+				default:
+					continue
+				}
+			}
+			clients = append(clients, con)
+		}
+	}
+	return clients
 }
 
 func (s *DiscoveryServer) WaitForRequestLimit(ctx context.Context) error {

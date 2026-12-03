@@ -39,6 +39,7 @@ import (
 	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/env"
 	pm "istio.io/istio/pkg/model"
+	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/util/sets"
 	"istio.io/istio/pkg/xds"
 )
@@ -85,6 +86,8 @@ type Connection struct {
 
 	s   *DiscoveryServer
 	ids []string
+	// authClusterID is the cluster the connection's credential was validated against, if known.
+	authClusterID cluster.ID
 }
 
 func (conn *Connection) XdsConnection() *xds.Connection {
@@ -216,7 +219,7 @@ func (s *DiscoveryServer) Stream(stream DiscoveryStream) error {
 		return status.Errorf(codes.ResourceExhausted, "request rate limit exceeded: %v", err)
 	}
 
-	ids, err := s.authenticate(ctx)
+	ids, authCluster, err := s.authenticate(ctx)
 	if err != nil {
 		return status.Error(codes.Unauthenticated, err.Error())
 	}
@@ -230,6 +233,7 @@ func (s *DiscoveryServer) Stream(stream DiscoveryStream) error {
 	s.globalPushContext().InitContext(s.Env, nil, nil)
 	con := newConnection(peerAddr, stream)
 	con.ids = ids
+	con.authClusterID = authCluster
 	con.s = s
 	return xds.Stream(con)
 }
@@ -267,7 +271,7 @@ func (s *DiscoveryServer) initConnection(node *core.Node, con *Connection, ident
 	// a better choice, it introduces a race condition; If we complete initialization of a new push
 	// context between initializeProxy and addCon, we would not get any pushes triggered for the new
 	// push context, leading the proxy to have a stale state until the next push.
-	s.addCon(con.ID(), con)
+	s.addCon(con)
 	// Register that initialization is complete. This triggers to calls that it is safe to access the
 	// proxy
 	defer con.MarkInitialized()
@@ -284,7 +288,7 @@ func (s *DiscoveryServer) closeConnection(con *Connection) {
 	if con.ID() == "" {
 		return
 	}
-	s.removeCon(con.ID())
+	s.removeCon(con)
 	s.WorkloadEntryController.OnDisconnect(con)
 }
 
@@ -308,6 +312,7 @@ func (s *DiscoveryServer) initProxyMetadata(node *core.Node) (*model.Proxy, erro
 	// Update the config namespace associated with this proxy
 	proxy.ConfigNamespace = model.GetProxyConfigNamespace(proxy)
 	proxy.XdsNode = node
+	disableHBONEConnectWaitIfUnsupported(proxy, node)
 	return proxy, nil
 }
 
@@ -437,13 +442,16 @@ func (s *DiscoveryServer) computeProxyState(proxy *model.Proxy, request *model.P
 			}
 		}
 	}
-	// compute the sidecarscope for both proxy type whenever it changes.
-	if shouldResetSidecarScope {
-		proxy.SetSidecarScope(push)
-	}
 	// only compute gateways for "router" type proxy and E/W gateway waypoints.
 	if shouldResetGateway && (proxy.Type == model.Router || proxy.IsAmbientEastWestGateway()) {
 		proxy.SetGatewaysForProxy(push)
+		if !slices.Equal(proxy.MergedGateway.GetGatewayNames(), proxy.PrevMergedGateway.GetGatewayNames()) {
+			shouldResetSidecarScope = true
+		}
+	}
+	// Router and east-west gateway scopes depend on the gateway set, we recompute sidecar scope after.
+	if shouldResetSidecarScope {
+		proxy.SetSidecarScope(push)
 	}
 	proxy.LastPushContext = push
 	if request != nil {
@@ -520,19 +528,27 @@ var KnownOrderedTypeUrls = sets.New(PushOrder...)
 func (s *DiscoveryServer) adsClientCount() int {
 	s.adsClientsMutex.RLock()
 	defer s.adsClientsMutex.RUnlock()
-	return len(s.adsClients)
+	return s.numAdsClients
+}
+
+func (s *DiscoveryServer) findClientByIP(clusterID cluster.ID, ip string) *Connection {
+	s.adsClientsMutex.RLock()
+	defer s.adsClientsMutex.RUnlock()
+
+	for _, con := range s.adsClients[ip] {
+		select {
+		case <-con.InitializedCh():
+			if con.proxy.Metadata.ClusterID == clusterID {
+				return con
+			}
+		default:
+		}
+	}
+	return nil
 }
 
 func (s *DiscoveryServer) ProxyUpdate(clusterID cluster.ID, ip string) {
-	var connection *Connection
-
-	for _, v := range s.Clients() {
-		if v.proxy.Metadata.ClusterID == clusterID && v.proxy.IPAddresses[0] == ip {
-			connection = v
-			break
-		}
-	}
-
+	connection := s.findClientByIP(clusterID, ip)
 	// It is possible that the envoy has not connected to this pilot, maybe connected to another pilot
 	if connection == nil {
 		return
@@ -592,24 +608,38 @@ func (s *DiscoveryServer) StartPush(req *model.PushRequest) {
 	}
 }
 
-func (s *DiscoveryServer) addCon(conID string, con *Connection) {
+func (s *DiscoveryServer) addCon(con *Connection) {
 	s.adsClientsMutex.Lock()
 	defer s.adsClientsMutex.Unlock()
-	s.adsClients[conID] = con
+	ip := con.proxy.IPAddresses[0]
+	clients := s.adsClients[ip]
+	if clients == nil {
+		clients = make(map[string]*Connection)
+		s.adsClients[ip] = clients
+	}
+	clients[con.ID()] = con
+	s.numAdsClients++
 	recordXDSClients(con.proxy.Metadata.IstioVersion, 1)
 }
 
-func (s *DiscoveryServer) removeCon(conID string) {
+func (s *DiscoveryServer) removeCon(con *Connection) {
 	s.adsClientsMutex.Lock()
 	defer s.adsClientsMutex.Unlock()
 
-	if con, exist := s.adsClients[conID]; !exist {
+	ip := con.proxy.IPAddresses[0]
+	clients := s.adsClients[ip]
+	conID := con.ID()
+	if _, exists := clients[conID]; !exists {
 		log.Errorf("ADS: Removing connection for non-existing node:%v.", conID)
 		xds.TotalXDSInternalErrors.Increment()
-	} else {
-		delete(s.adsClients, conID)
-		recordXDSClients(con.proxy.Metadata.IstioVersion, -1)
+		return
 	}
+	delete(clients, conID)
+	if len(clients) == 0 {
+		delete(s.adsClients, ip)
+	}
+	s.numAdsClients--
+	recordXDSClients(con.proxy.Metadata.IstioVersion, -1)
 }
 
 func (conn *Connection) Clusters() []string {

@@ -29,23 +29,31 @@ import (
 	"testing"
 	"time"
 
+	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpoint "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	tls "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	uatomic "go.uber.org/atomic"
 
+	networking "istio.io/api/networking/v1alpha3"
+	security "istio.io/api/security/v1beta1"
+	typev1beta1 "istio.io/api/type/v1beta1"
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
 	"istio.io/istio/pilot/pkg/networking/util"
 	"istio.io/istio/pilot/pkg/serviceregistry/memory"
+	"istio.io/istio/pilot/pkg/serviceregistry/provider"
 	"istio.io/istio/pilot/pkg/xds"
 	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	xdsfake "istio.io/istio/pilot/test/xds"
 	"istio.io/istio/pilot/test/xdstest"
 	"istio.io/istio/pkg/adsc"
+	"istio.io/istio/pkg/cluster"
+	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/constants"
 	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/protocol"
+	"istio.io/istio/pkg/config/schema/gvk"
 	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/log"
 	"istio.io/istio/pkg/slices"
@@ -75,7 +83,7 @@ func TestIncrementalPush(t *testing.T) {
 	})
 	ads := s.Connect(nil, nil, watchAll)
 	t.Run("Full Push", func(t *testing.T) {
-		s.Discovery.Push(&model.PushRequest{Forced: true})
+		s.Discovery.Push(&model.PushRequest{Forced: true}, true)
 		if _, err := ads.Wait(time.Second*5, watchAll...); err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +92,7 @@ func TestIncrementalPush(t *testing.T) {
 		ads.WaitClear()
 		s.Discovery.Push(&model.PushRequest{
 			ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.Endpoints, Name: "destall.default.svc.cluster.local", Namespace: "testns"}),
-		})
+		}, true)
 		if err := ads.WaitSingle(time.Second*5, v3.EndpointType, v3.ClusterType); err != nil {
 			t.Fatal(err)
 		}
@@ -94,7 +102,7 @@ func TestIncrementalPush(t *testing.T) {
 
 		s.Discovery.Push(&model.PushRequest{
 			ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.ServiceEntry, Name: "weighted.static.svc.cluster.local", Namespace: "default"}),
-		})
+		}, true)
 		if _, err := ads.Wait(time.Second*5, watchAll...); err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +115,7 @@ func TestIncrementalPush(t *testing.T) {
 
 		s.Discovery.Push(&model.PushRequest{
 			ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.ServiceEntry, Name: "weighted.static.svc.cluster.local", Namespace: "otherns"}),
-		})
+		}, true)
 		upd, _ := ads.Wait(time.Millisecond*100, watchAll...)
 		if slices.Contains(upd, v3.EndpointType) {
 			t.Fatalf("Expected no EDS push, got %v", upd)
@@ -120,7 +128,7 @@ func TestIncrementalPush(t *testing.T) {
 				model.ConfigKey{Kind: kind.ServiceEntry, Name: "weighted.static.svc.cluster.local", Namespace: "default"},
 				model.ConfigKey{Kind: kind.VirtualService, Name: "vs", Namespace: "testns"},
 			),
-		})
+		}, true)
 		if _, err := ads.Wait(time.Second*5, watchAll...); err != nil {
 			t.Fatal(err)
 		}
@@ -134,7 +142,7 @@ func TestIncrementalPush(t *testing.T) {
 		s.Discovery.Push(&model.PushRequest{
 			ConfigsUpdated: sets.New(
 				model.ConfigKey{Kind: kind.DestinationRule, Name: "destall", Namespace: "testns"}),
-		})
+		}, true)
 		if _, err := ads.Wait(time.Second*5, watchAll...); err != nil {
 			t.Fatal(err)
 		}
@@ -148,7 +156,7 @@ func TestIncrementalPush(t *testing.T) {
 		s.Discovery.Push(&model.PushRequest{
 			ConfigsUpdated: sets.New(
 				model.ConfigKey{Kind: kind.DestinationRule, Name: "destall", Namespace: "otherns"}),
-		})
+		}, true)
 		upd, _ := ads.Wait(time.Millisecond*100, watchAll...)
 		if slices.Contains(upd, v3.EndpointType) {
 			t.Fatalf("Expected no EDS push, got %v", upd)
@@ -161,7 +169,7 @@ func TestIncrementalPush(t *testing.T) {
 			ConfigsUpdated: sets.New(
 				model.ConfigKey{Kind: kind.ServiceEntry, Name: "destall.default.svc.cluster.local", Namespace: "testns"},
 				model.ConfigKey{Kind: kind.DestinationRule, Name: "destall", Namespace: "testns"}),
-		})
+		}, true)
 		if _, err := ads.Wait(time.Second*5, watchAll...); err != nil {
 			t.Fatal(err)
 		}
@@ -176,7 +184,7 @@ func TestIncrementalPush(t *testing.T) {
 				model.ConfigKey{Kind: kind.ServiceEntry, Name: "destall.default.svc.cluster.local", Namespace: "default"},
 				model.ConfigKey{Kind: kind.VirtualService, Name: "vs", Namespace: "testns"},
 				model.ConfigKey{Kind: kind.DestinationRule, Name: "destall", Namespace: "testns"}),
-		})
+		}, true)
 		if _, err := ads.Wait(time.Second*5, watchAll...); err != nil {
 			t.Fatal(err)
 		}
@@ -188,7 +196,7 @@ func TestIncrementalPush(t *testing.T) {
 		ads.WaitClear()
 		s.Discovery.Push(&model.PushRequest{
 			ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.DestinationRule, Name: "destall", Namespace: "testns"}),
-		})
+		}, true)
 		if _, err := ads.Wait(time.Second*5, v3.ClusterType, v3.EndpointType); err != nil {
 			t.Fatal(err)
 		}
@@ -200,7 +208,7 @@ func TestIncrementalPush(t *testing.T) {
 		ads.WaitClear()
 		s.Discovery.Push(&model.PushRequest{
 			ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.PeerAuthentication, Name: "default", Namespace: "testns"}),
-		})
+		}, true)
 		if _, err := ads.Wait(time.Second*5, v3.ClusterType, v3.EndpointType); err != nil {
 			t.Fatal(err)
 		}
@@ -212,12 +220,106 @@ func TestIncrementalPush(t *testing.T) {
 		ads.WaitClear()
 		s.Discovery.Push(&model.PushRequest{
 			ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.PeerAuthentication, Name: "default", Namespace: "otherns"}),
-		})
+		}, true)
 		upd, _ := ads.Wait(time.Second*5, watchAll...)
 		if slices.Contains(upd, v3.EndpointType) {
 			t.Fatalf("Expected no EDS push, got %v", upd)
 		}
 	})
+}
+
+func TestPeerAuthenticationUpdateAppliesToExistingEndpoints(t *testing.T) {
+	const (
+		hostname = "foo.com"
+		ns       = "default"
+		clusterN = "outbound|80||foo.com"
+	)
+	makePA := func(mode security.PeerAuthentication_MutualTLS_Mode) config.Config {
+		return config.Config{
+			Meta: config.Meta{Name: "pa", Namespace: ns, GroupVersionKind: gvk.PeerAuthentication},
+			Spec: &security.PeerAuthentication{
+				Selector: &typev1beta1.WorkloadSelector{MatchLabels: map[string]string{"app": "a"}},
+				Mtls:     &security.PeerAuthentication_MutualTLS{Mode: mode},
+			},
+		}
+	}
+	se := config.Config{
+		Meta: config.Meta{Name: "foo", Namespace: ns, GroupVersionKind: gvk.ServiceEntry},
+		Spec: &networking.ServiceEntry{
+			Hosts:      []string{hostname},
+			Ports:      []*networking.ServicePort{{Number: 80, Protocol: "HTTP", Name: "http"}},
+			Resolution: networking.ServiceEntry_STATIC,
+		},
+	}
+	ep := func(ip, app string) *model.IstioEndpoint {
+		return &model.IstioEndpoint{
+			Addresses:       []string{ip},
+			EndpointPort:    8080,
+			ServicePortName: "http",
+			Labels:          map[string]string{"app": app},
+			TLSMode:         model.IstioMutualTLSModeLabel,
+			HealthStatus:    model.Healthy,
+			Namespace:       ns,
+		}
+	}
+	shard := model.ShardKey{Cluster: cluster.ID("Kubernetes"), Provider: provider.Kubernetes}
+
+	s := xdsfake.NewFakeDiscoveryServer(t, xdsfake.FakeOptions{Configs: []config.Config{se, makePA(security.PeerAuthentication_MutualTLS_DISABLE)}})
+	s.Discovery.EDSCacheUpdate(shard, hostname, ns, []*model.IstioEndpoint{ep("10.0.0.1", "a"), ep("10.0.0.2", "a"), ep("10.0.0.3", "b")})
+	eds := s.Discovery.Generators[v3.EndpointType].(*xds.EdsGenerator)
+	w := &model.WatchedResource{TypeUrl: v3.EndpointType, ResourceNames: sets.New(clusterN)}
+	proxy := s.SetupProxy(&model.Proxy{Type: model.Router, ID: "gw." + ns, IPAddresses: []string{"1.1.1.1"}})
+
+	// mtls returns whether each endpoint is marked for the mTLS transport socket.
+	mtls := func() map[string]bool {
+		t.Helper()
+		req := &model.PushRequest{
+			Push:           s.PushContext(),
+			Forced:         true,
+			ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.PeerAuthentication, Name: "pa", Namespace: ns}),
+			Start:          time.Now(),
+		}
+		s.Discovery.Cache.Clear(req.ConfigsUpdated)
+		proxy.SetSidecarScope(req.Push)
+		res, _, err := eds.Generate(proxy, w, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cla := &endpoint.ClusterLoadAssignment{}
+		if err := res[0].Resource.UnmarshalTo(cla); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for _, le := range cla.Endpoints {
+			for _, lb := range le.LbEndpoints {
+				addr := lb.GetEndpoint().GetAddress().GetSocketAddress().GetAddress()
+				md := lb.GetMetadata().GetFilterMetadata()[util.EnvoyTransportSocketMetadataKey]
+				out[addr] = md.GetFields()[model.TLSModeLabelShortname].GetStringValue() == model.IstioMutualTLSModeLabel
+			}
+		}
+		return out
+	}
+	assertMTLS := func(step string, want map[string]bool) {
+		t.Helper()
+		retry.UntilSuccessOrFail(t, func() error {
+			if got := mtls(); !reflect.DeepEqual(got, want) {
+				return fmt.Errorf("%s: got %v, want %v", step, got, want)
+			}
+			return nil
+		}, retry.Timeout(5*time.Second))
+	}
+
+	assertMTLS("DISABLE", map[string]bool{"10.0.0.1": false, "10.0.0.2": false, "10.0.0.3": true})
+
+	if _, err := s.Store().Update(makePA(security.PeerAuthentication_MutualTLS_STRICT)); err != nil {
+		t.Fatal(err)
+	}
+	assertMTLS("STRICT", map[string]bool{"10.0.0.1": true, "10.0.0.2": true, "10.0.0.3": true})
+
+	if _, err := s.Store().Update(makePA(security.PeerAuthentication_MutualTLS_DISABLE)); err != nil {
+		t.Fatal(err)
+	}
+	assertMTLS("DISABLE again", map[string]bool{"10.0.0.1": false, "10.0.0.2": false, "10.0.0.3": true})
 }
 
 // Regression test for https://github.com/istio/istio/issues/38709
@@ -845,7 +947,7 @@ func TestDeleteService(t *testing.T) {
 }
 
 func fullPush(s *xdsfake.FakeDiscoveryServer) {
-	s.Discovery.Push(&model.PushRequest{Forced: true})
+	s.Discovery.Push(&model.PushRequest{Forced: true}, true)
 }
 
 func addTestClientEndpoints(m *memory.ServiceDiscovery) {
@@ -941,7 +1043,7 @@ func testOverlappingPorts(s *xdsfake.FakeDiscoveryServer, adsc *adsc.ADSC, t *te
 			Kind: kind.ServiceEntry,
 			Name: "overlapping.cluster.local",
 		}),
-	})
+	}, true)
 	_, _ = adsc.Wait(5 * time.Second)
 
 	// After the incremental push, we should still see the endpoint
@@ -1576,7 +1678,7 @@ func TestEdsLocalCluster(t *testing.T) {
 	t.Run("DR change does not recompute local_cluster", func(t *testing.T) {
 		s.Discovery.Push(&model.PushRequest{
 			ConfigsUpdated: sets.New(model.ConfigKey{Kind: kind.DestinationRule, Name: "any", Namespace: svcNS}),
-		})
+		}, true)
 		// A partial push that doesn't touch local_cluster should not produce a non-empty
 		// response for this proxy (it's only watching local_cluster).
 		ads.ExpectNoResponse(t)
@@ -1621,7 +1723,7 @@ func TestEdsLocalCluster(t *testing.T) {
 				Name:      "other.default.svc.cluster.local",
 				Namespace: svcNS,
 			}),
-		})
+		}, true)
 		ads.ExpectNoResponse(t)
 	})
 
@@ -1694,6 +1796,89 @@ func TestEdsLocalCluster(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestEdsLocalClusterOutOfEgressScope verifies that the self-discovery local_cluster
+// resolves the proxy's own service from the global service index even when a Sidecar
+// CR excludes that service from the proxy's egress scope.
+func TestEdsLocalClusterOutOfEgressScope(t *testing.T) {
+	const (
+		proxyIP  = "1.1.1.1"
+		svcNS    = "default"
+		svcName  = "local"
+		svcHost  = "local.default.svc.cluster.local"
+		nodeID   = "sidecar~1.1.1.1~test.default~default.svc.cluster.local"
+		portName = "http"
+	)
+
+	s := xdsfake.NewFakeDiscoveryServer(t, xdsfake.FakeOptions{
+		// Egress scope only allows an unrelated service; the proxy's own service
+		// (local.default.svc.cluster.local) is intentionally NOT included.
+		ConfigString: `
+apiVersion: networking.istio.io/v1beta1
+kind: Sidecar
+metadata:
+  name: default
+  namespace: default
+spec:
+  egress:
+  - hosts:
+    - "default/other.default.svc.cluster.local"
+`,
+	})
+	svc := &model.Service{
+		Hostname: host.Name(svcHost),
+		Ports: model.PortList{{
+			Name:     portName,
+			Port:     80,
+			Protocol: protocol.HTTP,
+		}},
+		Attributes: model.ServiceAttributes{Namespace: svcNS, Name: svcName},
+	}
+	s.MemRegistry.AddService(svc)
+	s.MemRegistry.AddInstance(&model.ServiceInstance{
+		Service:     svc,
+		ServicePort: svc.Ports[0],
+		Endpoint: &model.IstioEndpoint{
+			Addresses:       []string{proxyIP},
+			ServicePortName: portName,
+			EndpointPort:    80,
+			Locality:        model.Locality{Label: "region1/zone1/subzone1"},
+			TLSMode:         model.IstioMutualTLSModeLabel,
+			HealthStatus:    model.Healthy,
+		},
+	})
+	s.EnsureSynced(t)
+
+	ads := s.ConnectADS().
+		WithID(nodeID).
+		WithType(v3.EndpointType).
+		WithMetadata(model.NodeMetadata{
+			Namespace: svcNS,
+			Labels: map[string]string{
+				"topology.kubernetes.io/region": "region1",
+				"topology.kubernetes.io/zone":   "zone1",
+			},
+		})
+	resp := ads.RequestResponseAck(t, &discovery.DiscoveryRequest{
+		TypeUrl:       v3.EndpointType,
+		ResourceNames: []string{util.SelfDiscoveryCluster},
+	})
+
+	if len(resp.Resources) != 1 {
+		t.Fatalf("expected 1 resource, got %d", len(resp.Resources))
+	}
+	cla := &endpoint.ClusterLoadAssignment{}
+	if err := resp.Resources[0].UnmarshalTo(cla); err != nil {
+		t.Fatal(err)
+	}
+	hosts := 0
+	for _, lle := range cla.Endpoints {
+		hosts += len(lle.LbEndpoints)
+	}
+	if hosts != 1 {
+		t.Fatalf("expected 1 endpoint in local_cluster despite being out of egress scope, got %d", hosts)
+	}
 }
 
 // TestEdsLocalClusterHashFilter verifies that filterIstioEndpoint restricts the
@@ -1921,7 +2106,7 @@ func TestEdsLocalClusterSteadyStateNoService(t *testing.T) {
 			Name:      "other.default.svc.cluster.local",
 			Namespace: "default",
 		}),
-	})
+	}, true)
 	ads.ExpectNoResponse(t)
 }
 
@@ -2259,4 +2444,155 @@ spec:
 	if !reflect.DeepEqual(want, gotPriority) {
 		t.Errorf("CLA priorities = %v, want %v", gotPriority, want)
 	}
+}
+
+// TestEdsCacheNotPoisonedByMergedPush covers EDS cache poisoning by a gateway whose SidecarScope regressed to an old
+// DestinationRule when PILOT_ENABLE_EDS_DEBOUNCE=false.
+//
+// Un-debounced EDS pushes run concurrently with full pushes, so an EDS push can read the old push context and be
+// enqueued after a DR full push. PushRequest merging used to keep the later-enqueued (older) push context, and
+// computeProxyState rebuilt the gateway's SidecarScope from it with the old DR subsets but a fresh Start. The EDS
+// cache key (EndpointBuilder.WriteHash) has the DR name/namespace but not its subsets, and is shared by all gateways
+// with the same cluster/network/locality, so the stale result was cached and served to every gateway on the istiod
+// instance:
+//  1. after the DR subset change, correct gateways still got the old subset's pods;
+//  2. once the old pods were removed, they got empty EDS (no healthy upstream);
+//  3. new connections got the same empty EDS, until ClearAll or the next SE/DR/endpoint change for the service.
+//
+// Merging now keeps the most recent push context (see TestMergeUpdateRequest).
+func TestEdsCacheNotPoisonedByMergedPush(t *testing.T) {
+	const (
+		hostname = "foo.com"
+		ns       = "default"
+		clusterN = "outbound|80|stable|foo.com"
+	)
+	makeDR := func(hash string) config.Config {
+		return config.Config{
+			Meta: config.Meta{Name: "foo", Namespace: ns, GroupVersionKind: gvk.DestinationRule},
+			Spec: &networking.DestinationRule{
+				Host:    hostname,
+				Subsets: []*networking.Subset{{Name: "stable", Labels: map[string]string{"hash": hash}}},
+			},
+		}
+	}
+	se := config.Config{
+		Meta: config.Meta{Name: "foo", Namespace: ns, GroupVersionKind: gvk.ServiceEntry},
+		Spec: &networking.ServiceEntry{
+			Hosts:      []string{hostname},
+			Ports:      []*networking.ServicePort{{Number: 80, Protocol: "HTTP", Name: "http"}},
+			Resolution: networking.ServiceEntry_STATIC,
+		},
+	}
+	ep := func(ip, hash string) *model.IstioEndpoint {
+		return &model.IstioEndpoint{
+			Addresses:       []string{ip},
+			EndpointPort:    8080,
+			ServicePortName: "http",
+			Labels:          map[string]string{"hash": hash},
+			HealthStatus:    model.Healthy,
+			Namespace:       ns,
+		}
+	}
+	shard := model.ShardKey{Cluster: cluster.ID("Kubernetes"), Provider: provider.Kubernetes}
+	drKey := model.ConfigKey{Kind: kind.DestinationRule, Name: "foo", Namespace: ns}
+	epKey := model.ConfigKey{Kind: kind.Endpoints, Name: hostname, Namespace: ns}
+
+	s := xdsfake.NewFakeDiscoveryServer(t, xdsfake.FakeOptions{Configs: []config.Config{se, makeDR("old")}})
+	setEndpoints := func(eps ...*model.IstioEndpoint) { s.Discovery.EDSCacheUpdate(shard, hostname, ns, eps) }
+	setEndpoints(ep("10.0.0.1", "old"))
+	eds := s.Discovery.Generators[v3.EndpointType].(*xds.EdsGenerator)
+	w := &model.WatchedResource{TypeUrl: v3.EndpointType, ResourceNames: sets.New(clusterN)}
+
+	gateway := func(id, ip string) *model.Proxy {
+		return s.SetupProxy(&model.Proxy{
+			Type: model.Router, ID: id + "." + ns, IPAddresses: []string{ip},
+			Locality: &core.Locality{Region: "eu-south-1"},
+		})
+	}
+	subsetHash := func(p *model.Proxy) string {
+		dr := p.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, p, hostname)
+		if dr == nil {
+			return ""
+		}
+		return dr.GetRule().Spec.(*networking.DestinationRule).Subsets[0].Labels["hash"]
+	}
+	// gen generates EDS for p and asserts whether it was served from the cache.
+	gen := func(p *model.Proxy, req *model.PushRequest, wantCached bool) []string {
+		t.Helper()
+		res, details, err := eds.Generate(p, w, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "cached:0/1"
+		if wantCached {
+			want = "cached:1/1"
+		}
+		if !strings.Contains(details.AdditionalInfo, " "+want+" ") {
+			t.Fatalf("%s: expected %s, got %q", p.ID, want, details.AdditionalInfo)
+		}
+		if len(res) == 0 {
+			return nil
+		}
+		cla := &endpoint.ClusterLoadAssignment{}
+		if err := res[0].Resource.UnmarshalTo(cla); err != nil {
+			t.Fatal(err)
+		}
+		return xdstest.ExtractEndpoints(cla)
+	}
+	// push mirrors DiscoveryServer.Push + StartPush: drop the cache for the updated configs, then stamp Start.
+	push := func(configs ...model.ConfigKey) *model.PushRequest {
+		req := &model.PushRequest{Push: s.PushContext(), ConfigsUpdated: sets.New(configs...), Reason: model.NewReasonStats(model.EndpointUpdate)}
+		s.Discovery.Cache.Clear(req.ConfigsUpdated)
+		req.Start = time.Now()
+		return req
+	}
+	assertEndpoints := func(step string, got []string) {
+		t.Helper()
+		if len(got) != 1 || got[0] != "10.0.0.2:8080" {
+			t.Errorf("%s: expected [10.0.0.2:8080], got %v", step, got)
+		}
+	}
+
+	stale := gateway("gw-stale", "1.1.1.1")
+	oldPush := s.PushContext()
+
+	// Canary promotion: the DR's stable subset is rewritten to the new pod hash.
+	if _, err := s.Store().Update(makeDR("new")); err != nil {
+		t.Fatal(err)
+	}
+	retry.UntilSuccessOrFail(t, func() error {
+		if got := subsetHash(gateway("probe", "9.9.9.9")); got != "new" {
+			return fmt.Errorf("push context not updated yet: %q", got)
+		}
+		return nil
+	}, retry.Timeout(5*time.Second))
+
+	// gw-stale's DR full push is merged with an un-debounced EDS push that read the old push context, and
+	// computeProxyState rebuilds its SidecarScope from the merged push context.
+	full := push(drKey)
+	full.Forced = true
+	merged := full.CopyMerge(&model.PushRequest{Push: oldPush, ConfigsUpdated: sets.New(epKey), Start: time.Now()})
+	stale.SetSidecarScope(merged.Push)
+	if got := subsetHash(stale); got != "new" {
+		t.Fatalf("gw-stale's SidecarScope regressed to the %q DR", got)
+	}
+
+	setEndpoints(ep("10.0.0.1", "old"), ep("10.0.0.2", "new"))
+	fresh := gateway("gw-fresh", "1.1.1.2")
+
+	// [1] New pods ready: gw-stale regenerates and writes the cache entry that gw-fresh is then served from, so it
+	// must not contain the old pod.
+	req := push(epKey)
+	assertEndpoints("[1] gw-stale after DR change", gen(stale, req, false))
+	assertEndpoints("[1] gw-fresh after DR change", gen(fresh, req, true))
+
+	// [2] Old pods removed: the shared entry must keep the new pod rather than drop to empty EDS.
+	setEndpoints(ep("10.0.0.2", "new"))
+	req = push(epKey)
+	assertEndpoints("[2] gw-stale after old pods removed", gen(stale, req, false))
+	assertEndpoints("[2] gw-fresh after old pods removed", gen(fresh, req, true))
+
+	// [3] A gateway (re)connecting to this istiod is served the new pod from the cache.
+	assertEndpoints("[3] newly connected gateway",
+		gen(gateway("gw-reconnect", "1.1.1.3"), &model.PushRequest{Push: s.PushContext(), Start: time.Now(), Forced: true}, true))
 }

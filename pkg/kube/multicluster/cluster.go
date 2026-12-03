@@ -27,9 +27,11 @@ import (
 
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pkg/cluster"
+	"istio.io/istio/pkg/config/mesh/kubemesh"
 	"istio.io/istio/pkg/config/mesh/meshwatcher"
 	"istio.io/istio/pkg/config/schema/gvr"
 	"istio.io/istio/pkg/kube"
+	"istio.io/istio/pkg/kube/informerfactory"
 	"istio.io/istio/pkg/kube/kclient"
 	"istio.io/istio/pkg/kube/krt"
 	"istio.io/istio/pkg/kube/kubetypes"
@@ -41,7 +43,115 @@ var _ krt.ResourceNamer = &Cluster{}
 
 const ClusterKRTMetadataKey = "cluster"
 
-// Cluster defines cluster struct
+// clusterGenerationKRTMetadataKey identifies the cluster generation a collection was built for.
+const clusterGenerationKRTMetadataKey = "clusterGeneration"
+
+// ClusterCollections is a restricted, read-only view over one generation of a Cluster: its ID, its
+// client, its stop channel and the krt collections built from its informers. It exists so that code
+// outside this package can derive krt collections from a cluster's informers without ever holding
+// the *Cluster itself.
+//
+// Deriving a krt collection registers a handler on the source collection, and
+// that registration lives until the derived collection is stopped. A remote cluster's collections
+// are per-generation — they are discarded when the cluster is removed or its credentials rotate — so
+// a derived collection that is not stopped with the cluster keeps its registration, its informer and
+// the whole *Cluster alive for the lifetime of the process. Handing out only this view keeps the set
+// of places that can make that mistake small enough to audit.
+//
+// A ClusterCollections is only produced where deriving collections is safe:
+//   - in the callbacks of NestedCollectionFromLocalAndRemote and
+//     NestedManyCollectionsFromLocalAndRemote, which run inside the cluster's lifecycle and whose
+//     results are dropped when the cluster goes away;
+//   - from Controller.ConfigCluster, whose cluster lives for the lifetime of the process (its stop
+//     channel is the controller's, so passing it to krt.WithStop is a no-op but still correct).
+//
+// Rules for callers:
+//   - Build every derived collection with krt.WithStop(cc.GetStop()), never with a process-wide stop
+//     channel.
+//   - Do not retain a ClusterCollections, or the collections it returns, past the call that received
+//     it. After a credential rotation the same cluster ID is served by a new generation; the old
+//     collections are frozen at rotation time, fed by informers that are no longer running.
+//   - Use Client() for things that do not create an informer — write clients, object filters, direct
+//     API calls.
+type ClusterCollections struct {
+	cluster *Cluster
+}
+
+// ID returns the ID of the cluster.
+func (cc ClusterCollections) ID() cluster.ID {
+	return cc.cluster.ID
+}
+
+// Metadata returns the metadata identifying this cluster generation. It must be set on any collection
+// that is later looked up with FetchClusterCollection.
+func (cc ClusterCollections) Metadata() krt.Metadata {
+	return krt.Metadata{
+		ClusterKRTMetadataKey:           cc.cluster.ID,
+		clusterGenerationKRTMetadataKey: cc.cluster.kubeConfigSha,
+	}
+}
+
+// Client returns the cluster's kube client.
+//
+// Building a *new* informer on it — one for a (resource, filter) combination the cluster does not
+// already have — requires starting it yourself:
+//
+//	inf := kclient.NewFiltered[T](cc.Client(), filter)
+//	inf.Start(cc.GetStop())
+//	col := krt.WrapClient(inf, krt.WithStop(cc.GetStop()), ...)
+//
+// Prefer the collection accessors below, which are already started and synced.
+func (cc ClusterCollections) Client() kube.Client {
+	return cc.cluster.Client
+}
+
+// GetStop returns the stop channel for the cluster. Every collection derived from this view must be
+// built with krt.WithStop(cc.GetStop()) so it is torn down with the cluster.
+func (cc ClusterCollections) GetStop() <-chan struct{} {
+	return cc.cluster.stop
+}
+
+// MeshConfig returns the restricted mesh configuration for this cluster generation.
+func (cc ClusterCollections) MeshConfig() krt.Singleton[meshwatcher.RestrictedMeshConfig] {
+	return cc.cluster.MeshConfig()
+}
+
+// Namespaces returns the namespaces collection.
+func (cc ClusterCollections) Namespaces() krt.Collection[*corev1.Namespace] {
+	return cc.cluster.namespaces()
+}
+
+// Pods returns the pods collection.
+func (cc ClusterCollections) Pods() krt.Collection[*corev1.Pod] {
+	return cc.cluster.pods()
+}
+
+// Services returns the services collection.
+func (cc ClusterCollections) Services() krt.Collection[*corev1.Service] {
+	return cc.cluster.services()
+}
+
+// EndpointSlices returns the endpointSlices collection.
+func (cc ClusterCollections) EndpointSlices() krt.Collection[*discovery.EndpointSlice] {
+	return cc.cluster.endpointSlices()
+}
+
+// Nodes returns the nodes collection.
+func (cc ClusterCollections) Nodes() krt.Collection[*corev1.Node] {
+	return cc.cluster.nodes()
+}
+
+// Gateways returns the gateways collection.
+func (cc ClusterCollections) Gateways() krt.Collection[*gatewayv1.Gateway] {
+	return cc.cluster.gateways()
+}
+
+// Cluster defines cluster struct.
+//
+// A Cluster owns one generation of a remote (or the config) cluster: its client, its informers, its
+// stop channel and the krt collections built from those informers. The collections are deliberately
+// unexported; code outside this package gets at them through ClusterCollections, which documents the
+// rules that keep derived collections from outliving the cluster they read from.
 type Cluster struct {
 	// ID of the cluster.
 	ID cluster.ID
@@ -51,6 +161,9 @@ type Cluster struct {
 	kubeConfigSha [sha256.Size]byte
 	// SourceSecret identifies the secret that produced this cluster (for remote clusters).
 	SourceSecret types.NamespacedName
+
+	systemNamespace   string
+	meshConfigMapName string
 
 	stop chan struct{}
 	// initialSync is marked when RunAndWait completes
@@ -80,6 +193,7 @@ type Cluster struct {
 
 // remoteClusterCollections holds per-cluster KRT collections.
 type remoteClusterCollections struct {
+	meshConfig     krt.Singleton[meshwatcher.RestrictedMeshConfig]
 	namespaces     krt.Collection[*corev1.Namespace]
 	pods           krt.Collection[*corev1.Pod]
 	services       krt.Collection[*corev1.Service]
@@ -88,33 +202,39 @@ type remoteClusterCollections struct {
 	gateways       krt.Collection[*gatewayv1.Gateway]
 }
 
-// Namespaces returns the namespaces collection.
-func (c *Cluster) Namespaces() krt.Collection[*corev1.Namespace] {
+// MeshConfig exposes only trust domain and service scope. Unavailable remote configuration
+// falls back to the config cluster after the remote sync timeout.
+func (c *Cluster) MeshConfig() krt.Singleton[meshwatcher.RestrictedMeshConfig] {
+	return c.remoteClusterCollections.Load().meshConfig
+}
+
+// namespaces returns the namespaces collection.
+func (c *Cluster) namespaces() krt.Collection[*corev1.Namespace] {
 	return c.remoteClusterCollections.Load().namespaces
 }
 
-// Pods returns the pods collection.
-func (c *Cluster) Pods() krt.Collection[*corev1.Pod] {
+// pods returns the pods collection.
+func (c *Cluster) pods() krt.Collection[*corev1.Pod] {
 	return c.remoteClusterCollections.Load().pods
 }
 
-// Services returns the services collection.
-func (c *Cluster) Services() krt.Collection[*corev1.Service] {
+// services returns the services collection.
+func (c *Cluster) services() krt.Collection[*corev1.Service] {
 	return c.remoteClusterCollections.Load().services
 }
 
-// EndpointSlices returns the endpointSlices collection.
-func (c *Cluster) EndpointSlices() krt.Collection[*discovery.EndpointSlice] {
+// endpointSlices returns the endpointSlices collection.
+func (c *Cluster) endpointSlices() krt.Collection[*discovery.EndpointSlice] {
 	return c.remoteClusterCollections.Load().endpointSlices
 }
 
-// Nodes returns the nodes collection.
-func (c *Cluster) Nodes() krt.Collection[*corev1.Node] {
+// nodes returns the nodes collection.
+func (c *Cluster) nodes() krt.Collection[*corev1.Node] {
 	return c.remoteClusterCollections.Load().nodes
 }
 
-// Gateways returns the gateways collection.
-func (c *Cluster) Gateways() krt.Collection[*gatewayv1.Gateway] {
+// gateways returns the gateways collection.
+func (c *Cluster) gateways() krt.Collection[*gatewayv1.Gateway] {
 	return c.remoteClusterCollections.Load().gateways
 }
 
@@ -173,12 +293,12 @@ func (c *Cluster) Run(mesh meshwatcher.WatcherCollection, handlers []handler, ac
 	if c.remoteClusterCollections.Load() != nil {
 		log.Infof("Configuring cluster %s with existing informers", c.ID)
 		syncers := []krt.Syncer{
-			c.Namespaces(),
-			c.Gateways(),
-			c.Services(),
-			c.Nodes(),
-			c.EndpointSlices(),
-			c.Pods(),
+			c.namespaces(),
+			c.gateways(),
+			c.services(),
+			c.nodes(),
+			c.endpointSlices(),
+			c.pods(),
 		}
 		for _, syncer := range syncers {
 			if !syncer.WaitUntilSynced(c.stop) {
@@ -217,16 +337,19 @@ func (c *Cluster) Run(mesh meshwatcher.WatcherCollection, handlers []handler, ac
 	// Build a namespace watcher. This must have no filter, since this is our input to the filter itself.
 	// This must be done before we build components, so they can access the filter.
 	namespaces := kclient.New[*corev1.Namespace](c.Client)
-	// When this cluster stops, clean up the namespace watcher
+	meshFactory := informerfactory.NewSharedInformerFactory()
+	// When this cluster stops, clean up the namespace watcher and join the optional
+	// mesh informer's goroutines, which are not owned by the main client's factory.
 	go func() {
 		<-c.stop
 		namespaces.ShutdownHandlers()
+		meshFactory.Shutdown()
 	}()
 	// This will start a namespace informer and wait for it to be ready.
 	filter := filter.NewDiscoveryNamespacesFilter(namespaces, mesh, c.stop)
 	kube.SetObjectFilter(c.Client, filter)
 
-	c.remoteClusterCollections.Store(buildClusterCollections(c.Client, c.ID, opts))
+	c.remoteClusterCollections.Store(buildClusterCollections(c.Client, c.ID, c.buildMeshConfigCollection(mesh, meshFactory, opts), opts))
 
 	// Invoke handler callbacks (clusterAdded/clusterUpdated)
 	syncers := make([]ComponentConstraint, 0, len(handlers))
@@ -256,12 +379,12 @@ func (c *Cluster) Run(mesh meshwatcher.WatcherCollection, handlers []handler, ac
 
 	// Also wait for KRT collections to sync
 	krtSyncers := []krt.Syncer{
-		c.Namespaces(),
-		c.Gateways(),
-		c.Services(),
-		c.Nodes(),
-		c.EndpointSlices(),
-		c.Pods(),
+		c.namespaces(),
+		c.gateways(),
+		c.services(),
+		c.nodes(),
+		c.endpointSlices(),
+		c.pods(),
 	}
 	for _, syncer := range krtSyncers {
 		if !syncer.WaitUntilSynced(c.stop) {
@@ -279,15 +402,42 @@ func (c *Cluster) Run(mesh meshwatcher.WatcherCollection, handlers []handler, ac
 	c.closeSyncedCh()
 }
 
+// optionalMeshClient keeps the optional ConfigMap informer out of the cluster client's
+// RunAndWait barrier. NewConfigMapSource starts it independently with the cluster stop channel.
+type optionalMeshClient struct {
+	kube.Client
+	factory informerfactory.InformerFactory
+}
+
+func (c optionalMeshClient) Informers() informerfactory.InformerFactory {
+	return c.factory
+}
+
+func (c *Cluster) buildMeshConfigCollection(
+	mesh meshwatcher.WatcherCollection,
+	factory informerfactory.InformerFactory,
+	opts krt.OptionsBuilder,
+) krt.Singleton[meshwatcher.RestrictedMeshConfig] {
+	client := optionalMeshClient{Client: c.Client, factory: factory}
+	source := kubemesh.NewConfigMapSource(client, c.systemNamespace, c.meshConfigMapName, kubemesh.MeshConfigKey, opts)
+	remote := meshwatcher.NewCollection(opts, source)
+	return meshwatcher.NewRestrictedCollection(mesh, remote, features.RemoteClusterTimeout, opts)
+}
+
 // buildClusterCollections creates the standard KRT collections for a cluster.
 // This is used for both config and remote clusters to ensure identical collection setup.
-func buildClusterCollections(client kube.Client, clusterID cluster.ID, opts krt.OptionsBuilder) *remoteClusterCollections {
+func buildClusterCollections(
+	client kube.Client,
+	clusterID cluster.ID,
+	meshConfig krt.Singleton[meshwatcher.RestrictedMeshConfig],
+	opts krt.OptionsBuilder,
+) *remoteClusterCollections {
 	defaultFilter := kclient.Filter{
 		ObjectFilter: client.ObjectFilter(),
 	}
 
 	Namespaces := krt.NewInformer[*corev1.Namespace](client, opts.With(
-		krt.WithName("informer/Namespaces"),
+		krt.WithName(fmt.Sprintf("informer/Namespaces[%s]", clusterID)),
 		krt.WithMetadata(krt.Metadata{
 			ClusterKRTMetadataKey: clusterID,
 		}),
@@ -297,7 +447,7 @@ func buildClusterCollections(client kube.Client, clusterID cluster.ID, opts krt.
 		ObjectTransform: kube.StripPodUnusedFields,
 		FieldSelector:   "status.phase!=Failed",
 	}, opts.With(
-		krt.WithName("informer/Pods"),
+		krt.WithName(fmt.Sprintf("informer/Pods[%s]", clusterID)),
 		krt.WithMetadata(krt.Metadata{
 			ClusterKRTMetadataKey: clusterID,
 		}),
@@ -305,14 +455,14 @@ func buildClusterCollections(client kube.Client, clusterID cluster.ID, opts krt.
 
 	gatewayClient := kclient.NewDelayedInformer[*gatewayv1.Gateway](client, gvr.KubernetesGateway, kubetypes.StandardInformer, defaultFilter)
 	Gateways := krt.WrapClient(gatewayClient, opts.With(
-		krt.WithName("informer/Gateways"),
+		krt.WithName(fmt.Sprintf("informer/Gateways[%s]", clusterID)),
 		krt.WithMetadata(krt.Metadata{
 			ClusterKRTMetadataKey: clusterID,
 		}),
 	)...)
 	servicesClient := kclient.NewFiltered[*corev1.Service](client, defaultFilter)
 	Services := krt.WrapClient(servicesClient, opts.With(
-		krt.WithName("informer/Services"),
+		krt.WithName(fmt.Sprintf("informer/Services[%s]", clusterID)),
 		krt.WithMetadata(krt.Metadata{
 			ClusterKRTMetadataKey: clusterID,
 		}),
@@ -322,7 +472,7 @@ func buildClusterCollections(client kube.Client, clusterID cluster.ID, opts krt.
 		ObjectFilter:    client.ObjectFilter(),
 		ObjectTransform: kube.StripNodeUnusedFields,
 	}, opts.With(
-		krt.WithName("informer/Nodes"),
+		krt.WithName(fmt.Sprintf("informer/Nodes[%s]", clusterID)),
 		krt.WithMetadata(krt.Metadata{
 			ClusterKRTMetadataKey: clusterID,
 		}),
@@ -331,13 +481,14 @@ func buildClusterCollections(client kube.Client, clusterID cluster.ID, opts krt.
 	EndpointSlices := krt.NewFilteredInformer[*discovery.EndpointSlice](client, kclient.Filter{
 		ObjectFilter: client.ObjectFilter(),
 	}, opts.With(
-		krt.WithName("informer/EndpointSlices"),
+		krt.WithName(fmt.Sprintf("informer/EndpointSlices[%s]", clusterID)),
 		krt.WithMetadata(krt.Metadata{
 			ClusterKRTMetadataKey: clusterID,
 		}),
 	)...)
 
 	return &remoteClusterCollections{
+		meshConfig:     meshConfig,
 		namespaces:     Namespaces,
 		pods:           Pods,
 		services:       Services,
@@ -415,12 +566,12 @@ func (c *Cluster) reportStatus(status string) {
 
 func (c *Cluster) hasInitialCollections() bool {
 	return c.remoteClusterCollections.Load() != nil &&
-		c.Namespaces() != nil &&
-		c.Gateways() != nil &&
-		c.Services() != nil &&
-		c.Nodes() != nil &&
-		c.EndpointSlices() != nil &&
-		c.Pods() != nil
+		c.namespaces() != nil &&
+		c.gateways() != nil &&
+		c.services() != nil &&
+		c.nodes() != nil &&
+		c.endpointSlices() != nil &&
+		c.pods() != nil
 }
 
 // WaitUntilSynced waits for the cluster to be fully synced.
@@ -432,6 +583,32 @@ func (c *Cluster) WaitUntilSynced(stop <-chan struct{}) bool {
 	// First wait to confirm all of the collections are assigned
 	// and then check if they are synced.
 	kube.WaitForCacheSync(fmt.Sprintf("cluster[%s] synced", c.ID), stop, c.hasInitialCollections, c.HasSynced)
+
+	return true
+}
+
+// WaitUntilInitiallySynced waits for the cluster to be fully synced
+// compared to WaitUntilSynced, this method does not return when cluster initial sync has timed out,
+// it will only return when the cluster is closed, has synced or the stop channel is closed.
+func (c *Cluster) WaitUntilInitiallySynced(stop <-chan struct{}) bool {
+	if c.Closed() {
+		return true
+	}
+	if c.initialSync.Load() {
+		return true
+	}
+
+	// First wait to confirm all of the collections are assigned
+	// and then check if they are synced.
+	kube.WaitForCacheSync(fmt.Sprintf("cluster[%s] synced", c.ID), stop, func() bool {
+		if c.Closed() {
+			return true
+		}
+		if c.initialSync.Load() {
+			return true
+		}
+		return false
+	})
 
 	return true
 }

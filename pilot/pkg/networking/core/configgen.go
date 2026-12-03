@@ -42,8 +42,19 @@ type ConfigGenerator interface {
 	// BuildHTTPRoutes returns the list of HTTP routes for the given proxy. This is the RDS output
 	BuildHTTPRoutes(node *model.Proxy, req *model.PushRequest, routeNames []string) ([]*discovery.Resource, model.XdsLogDetails)
 
-	// BuildNameTable returns list of hostnames and the associated IPs
+	// BuildDeltaHTTPRoutes returns both a list of resources that need to be pushed for a given proxy and a list of
+	// resources that have been deleted and should be removed from a given proxy. This is Delta RDS output.
+	BuildDeltaHTTPRoutes(node *model.Proxy, req *model.PushRequest,
+		watched *model.WatchedResource) ([]*discovery.Resource, []string, model.XdsLogDetails, bool)
+
+	// BuildNameTable returns list of hostnames and the associated IPs. This is the SotW NDS output.
 	BuildNameTable(node *model.Proxy, push *model.PushContext) *dnsProto.NameTable
+
+	// BuildDeltaNameTable returns the DNS resources affected by a push (every hostname on a full push, only the
+	// updated ones on a partial push) and the previously sent hostnames that no longer produce any name.
+	// This is the Delta NDS output.
+	BuildDeltaNameTable(proxy *model.Proxy, updates *model.PushRequest,
+		watched *model.WatchedResource) ([]*discovery.Resource, []string, model.XdsLogDetails, bool)
 
 	// BuildExtensionConfiguration returns the list of extension configuration for the given proxy and list of names. This is the ECDS output.
 	BuildExtensionConfiguration(node *model.Proxy, push *model.PushContext, extensionConfigNames []string,

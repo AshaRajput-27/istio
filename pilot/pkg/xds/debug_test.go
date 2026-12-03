@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
+	"k8s.io/apimachinery/pkg/runtime"
 
 	"istio.io/istio/istioctl/pkg/util/configdump"
 	"istio.io/istio/pilot/pkg/features"
@@ -241,6 +242,68 @@ func TestDebugHandlers(t *testing.T) {
 	}
 }
 
+func TestAdszWatches(t *testing.T) {
+	s := xdsfake.NewFakeDiscoveryServer(t, xdsfake.FakeOptions{
+		KubernetesObjects: []runtime.Object{mkPod("pod", "sa", "127.0.0.1", "node")},
+	})
+
+	// Wildcard WDS subscription: the watch is tracked but resource names are intentionally elided.
+	wildcard := s.ConnectDeltaADS().WithType(v3.WorkloadType).
+		WithID("sidecar~1.1.1.1~wildcard.default~default.svc.cluster.local")
+	wildcard.Request(&discovery.DeltaDiscoveryRequest{})
+	wildcard.ExpectResponse()
+
+	// On-demand WDS subscription: subscribed and resolved names are tracked.
+	ondemand := s.ConnectDeltaADS().WithType(v3.AddressType).
+		WithID("ztunnel~2.2.2.2~ondemand.default~default.svc.cluster.local")
+	ondemand.Request(&discovery.DeltaDiscoveryRequest{
+		ResourceNamesSubscribe:   []string{"*"},
+		ResourceNamesUnsubscribe: []string{"*"},
+	})
+	ondemand.ExpectEmptyResponse()
+	ondemand.RequestResponseAck(&discovery.DeltaDiscoveryRequest{
+		ResourceNamesSubscribe: []string{"/127.0.0.1"},
+	})
+
+	adsz := func(path string) xds.AdsClients {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		s.DiscoveryDebug.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%v returned %v", path, rr.Code)
+		}
+		got := xds.AdsClients{}
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	full := adsz("/debug/adsz")
+	assert.Equal(t, full.Total, 2)
+	for _, c := range full.Connected {
+		switch {
+		case strings.HasPrefix(c.ConnectionID, "wildcard.default"):
+			assert.Equal(t, c.WatchesSummary[v3.WorkloadType], xds.WatchSummary{Count: 0, Wildcard: true})
+			assert.Equal(t, len(c.Watches[v3.WorkloadType]), 0)
+		case strings.HasPrefix(c.ConnectionID, "ondemand.default"):
+			assert.Equal(t, c.WatchesSummary[v3.AddressType], xds.WatchSummary{Count: 2, Wildcard: false})
+			assert.Equal(t, sets.New(c.Watches[v3.AddressType]...), sets.New("/127.0.0.1", "Kubernetes//Pod/default/pod"))
+		default:
+			t.Fatalf("unexpected connection %v", c.ConnectionID)
+		}
+	}
+
+	brief := adsz("/debug/adsz?brief")
+	assert.Equal(t, brief.Total, 2)
+	for _, c := range brief.Connected {
+		assert.Equal(t, len(c.Watches), 0)
+		if len(c.WatchesSummary) == 0 {
+			t.Fatalf("connection %v missing watches summary", c.ConnectionID)
+		}
+	}
+}
+
 func TestDebugAuthorization(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -384,6 +447,42 @@ func TestDebugProxyNamespaceRestriction(t *testing.T) {
 
 			assert.Equal(t, rr.Code, tt.wantStatus,
 				"namespace=%s accessing proxyID=%s", tt.callerNS, tt.proxyID)
+		})
+	}
+}
+
+func TestConfigDumpExactProxyID(t *testing.T) {
+	s := xdsfake.NewFakeDiscoveryServer(t, xdsfake.FakeOptions{})
+	s.ConnectADS().WithID("sidecar~10.0.0.1~bar-7d9f8b-x2k9q.default~default.svc.cluster.local").
+		RequestResponseAck(t, &discovery.DiscoveryRequest{TypeUrl: v3.ClusterType})
+	s.ConnectADS().WithID("sidecar~10.0.0.2~foo-5c6d7e-abcde.default~default.svc.cluster.local").
+		RequestResponseAck(t, &discovery.DiscoveryRequest{TypeUrl: v3.ClusterType})
+
+	var barConID string
+	for _, c := range s.Discovery.Clients() {
+		if c.Proxy().ID == "bar-7d9f8b-x2k9q.default" {
+			barConID = c.ID()
+		}
+	}
+	if barConID == "" {
+		t.Fatal("bar connection not found")
+	}
+
+	tests := []struct {
+		proxyID  string
+		wantCode int
+	}{
+		{proxyID: "bar-7d9f8b-x2k9q.default", wantCode: 200},
+		{proxyID: barConID, wantCode: 200},
+		{proxyID: "bar", wantCode: 404},
+		{proxyID: "bar-7d9f8b", wantCode: 404},
+		{proxyID: "bar-7d9f8b-x2k9q", wantCode: 404},
+		{proxyID: "default", wantCode: 404},
+		{proxyID: "-", wantCode: 404},
+	}
+	for _, tt := range tests {
+		t.Run(tt.proxyID, func(t *testing.T) {
+			getConfigDump(t, s.Discovery, tt.proxyID, tt.wantCode)
 		})
 	}
 }

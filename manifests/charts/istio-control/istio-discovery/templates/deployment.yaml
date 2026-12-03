@@ -28,6 +28,9 @@ spec:
   replicas: {{ .Values.replicaCount }}
 {{- end }}
 {{- end }}
+{{- if .Values.minReadySeconds }}
+  minReadySeconds: {{ .Values.minReadySeconds }}
+{{- end }}
   strategy:
     rollingUpdate:
       maxSurge: {{ .Values.rollingMaxSurge }}
@@ -76,7 +79,7 @@ spec:
 {{- toYaml . | nindent 8 }}
 {{- end }}
       tolerations:
-        - key: cni.istio.io/not-ready
+        - key: {{ .Values.taint.name | default "cni.istio.io/not-ready" | quote }}
           operator: "Exists"
 {{- with .Values.tolerations }}
 {{- toYaml . | nindent 8 }}
@@ -85,6 +88,7 @@ spec:
       topologySpreadConstraints:
 {{- toYaml . | nindent 8 }}
 {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       serviceAccountName: istiod{{- if not (eq .Values.revision "") }}-{{ .Values.revision }}{{- end }}
 {{- if .Values.global.priorityClassName }}
       priorityClassName: "{{ .Values.global.priorityClassName }}"
@@ -215,6 +219,8 @@ spec:
 {{- if .Values.global.trustBundleName }}
           - name: PILOT_CA_CERT_CONFIGMAP
             value: "{{ .Values.global.trustBundleName }}"
+          - name: PILOT_CLUSTER_TRUST_BUNDLE_NAME
+            value: "istio.io:istiod-ca:{{ .Values.global.trustBundleName }}"
 {{- end }}
 {{- if .Values.crlConfigMapName }}
           - name: PILOT_CRL_CONFIGMAP
@@ -224,11 +230,6 @@ spec:
             value: "{{ .Values.global.istiod.enableAnalysis }}"
           - name: CLUSTER_ID
             value: "{{ $.Values.global.multiCluster.clusterName | default `Kubernetes` }}"
-          - name: GOMAXPROCS
-            valueFrom:
-              resourceFieldRef:
-                resource: limits.cpu
-                divisor: "1"
           - name: PLATFORM
             value: "{{ coalesce .Values.global.platform .Values.platform }}"
           resources:

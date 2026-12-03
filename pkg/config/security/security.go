@@ -50,6 +50,7 @@ const (
 	attrRequestAudiences  = "request.auth.audiences" // intended audience(s) for this authentication information.
 	attrRequestPresenter  = "request.auth.presenter" // authorized presenter of the credential.
 	attrRequestClaims     = "request.auth.claims"    // claim name is surrounded by brackets, e.g. "request.auth.claims[iss]".
+	attrRequestPayload    = "request.auth.payload"   // metadata key and claim names are surrounded by brackets, e.g. "request.auth.payload[idp][iss]".
 	attrDestIP            = "destination.ip"         // supports both single ip and cidr, e.g. "10.1.2.3" or "10.1.0.0/16".
 	attrDestPort          = "destination.port"       // must be in the range [0, 65535].
 	attrDestLabel         = "destination.labels"     // label name is surrounded by brackets, e.g. "destination.labels[version]".
@@ -250,6 +251,8 @@ func ValidateAttribute(key string, values []string) error {
 	case isEqual(key, attrRequestPresenter):
 	case hasPrefix(key, attrRequestClaims):
 		return validateMapKey(key)
+	case hasPrefix(key, attrRequestPayload):
+		return validatePayloadKey(key)
 	case isEqual(key, attrDestIP):
 		return ValidateIPs(values)
 	case isEqual(key, attrDestPort):
@@ -317,6 +320,15 @@ func validateMapKey(key string) error {
 	return fmt.Errorf("bad key (%s): should have format a[b]", key)
 }
 
+var payloadKeyRegex = regexp.MustCompile(`^(\[[^\[\]]+\]){2,}$`)
+
+func validatePayloadKey(key string) error {
+	if payloadKeyRegex.MatchString(strings.TrimPrefix(key, attrRequestPayload)) {
+		return nil
+	}
+	return fmt.Errorf("bad key (%s): should have format %s[key][claim]", key, attrRequestPayload)
+}
+
 // ValidCipherSuites contains a list of all ciphers supported in Gateway.server.tls.cipherSuites
 // Extracted from: `bssl ciphers -openssl-name ALL | rg -v PSK`
 var ValidCipherSuites = sets.New(
@@ -367,6 +379,41 @@ func IsValidECDHCurve(cs string) bool {
 		return true
 	}
 	return ValidECDHCurves.Contains(cs)
+}
+
+// IsInvalidALPNProtocol reports whether the given ALPN protocol name cannot be advertised as-is by
+// Envoy. See https://datatracker.ietf.org/doc/html/rfc7301#section-3.1: a protocol name is a
+// non-empty byte string whose length fits in a single byte. Envoy joins the configured names with
+// commas before parsing them, so a name containing a comma would be silently split into several
+// protocols.
+func IsInvalidALPNProtocol(protocol string) bool {
+	return protocol == "" || len(protocol) > 255 || strings.Contains(protocol, ",")
+}
+
+// FilterALPNProtocols filters out invalid ALPN protocols which would lead Envoy to NACKing or to
+// advertising something other than what was configured.
+func FilterALPNProtocols(protocols []string) []string {
+	if len(protocols) == 0 {
+		return nil
+	}
+	ret := make([]string, 0, len(protocols))
+	seen := sets.New[string]()
+	for _, p := range protocols {
+		if IsInvalidALPNProtocol(p) {
+			if log.DebugEnabled() {
+				log.Debugf("ignoring invalid ALPN protocol: %q", p)
+			}
+			continue
+		}
+		if seen.InsertContains(p) {
+			if log.DebugEnabled() {
+				log.Debugf("ignoring duplicated ALPN protocol: %q", p)
+			}
+			continue
+		}
+		ret = append(ret, p)
+	}
+	return ret
 }
 
 // FilterCipherSuites filters out invalid cipher suites which would lead Envoy to NACKing.

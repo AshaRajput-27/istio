@@ -34,13 +34,16 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
 	wrappers "google.golang.org/protobuf/types/known/wrapperspb"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
+	meshconfig "istio.io/api/mesh/v1alpha1"
 	networking "istio.io/api/networking/v1alpha3"
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
 	"istio.io/istio/pilot/pkg/networking/core/loadbalancer"
 	"istio.io/istio/pilot/pkg/networking/telemetry"
 	"istio.io/istio/pilot/pkg/networking/util"
+	"istio.io/istio/pilot/pkg/serviceregistry/provider"
 	"istio.io/istio/pilot/pkg/util/protoconv"
 	"istio.io/istio/pilot/pkg/xds/endpoints"
 	xdsfilters "istio.io/istio/pilot/pkg/xds/filters"
@@ -106,10 +109,10 @@ type clusterWrapper struct {
 	// isDFPCluster indicates whether the cluster is a dynamic forward proxy cluster
 	isDFPCluster bool
 
-	// dnsWrappedLocalityLbEndpoints are the locality lb endpoints wrapped with IstioEndpoints.
-	// It is used to do failover priority label match with proxy labels.
+	// dnsWrappedLocalityLbEndpoints are the locality lb endpoints wrapped with IstioEndpoints, one
+	// entry per locality group. It is used to do failover priority label match with proxy labels.
 	// Only used for DNS type of clusters.
-	dnsWrappedLocalityLbEndpoints *loadbalancer.WrappedLocalityLbEndpoints
+	dnsWrappedLocalityLbEndpoints []*loadbalancer.WrappedLocalityLbEndpoints
 }
 
 // metadataCerts hosts client certificate related metadata specified in proxy metadata.
@@ -137,6 +140,7 @@ type ClusterBuilder struct {
 	passThroughBindIPs []string            // Passthrough IPs to be used while building clusters.
 	supportsIPv4       bool                // Whether Proxy IPs has IPv4 address.
 	supportsIPv6       bool                // Whether Proxy IPs has IPv6 address.
+	hboneConnectWait   bool                // Must also be included in clusterCache.
 	sendHbone          bool                // Does the proxy support HBONE
 	locality           *core.Locality      // Locality information of proxy.
 	proxyLabels        map[string]string   // Proxy labels.
@@ -148,6 +152,7 @@ type ClusterBuilder struct {
 	cache                     model.XdsCache
 	credentialSocketExist     bool
 	fileCredentialSocketExist bool
+	connectionSettings        *meshconfig.ProxyConfig_ConnectionSettings
 }
 
 // NewClusterBuilder builds an instance of ClusterBuilder.
@@ -162,6 +167,7 @@ func NewClusterBuilder(proxy *model.Proxy, req *model.PushRequest, cache model.X
 		supportsIPv4:       proxy.SupportsIPv4(),
 		supportsIPv6:       proxy.SupportsIPv6(),
 		sendHbone:          features.EnableHBONESend || proxy.IsWaypointProxy(),
+		hboneConnectWait:   util.HBONEConnectWaitEnabled(proxy),
 		locality:           proxy.Locality,
 		proxyLabels:        proxy.Labels,
 		proxyView:          proxy.GetView(),
@@ -186,6 +192,7 @@ func NewClusterBuilder(proxy *model.Proxy, req *model.PushRequest, cache model.X
 			cb.fileCredentialSocketExist = true
 		}
 	}
+	cb.connectionSettings = resolveConnectionSettings(proxy, req.Push)
 	return cb
 }
 
@@ -344,6 +351,24 @@ func (cb *ClusterBuilder) buildSubsetCluster(
 	return subsetCluster.build()
 }
 
+// buildDFPSubsetCluster builds the DFP cluster of a subset. A DFP cluster has no endpoints to select, so the subset
+// only applies its traffic policy. It shares the DNS cache of the host.
+func (cb *ClusterBuilder) buildDFPSubsetCluster(
+	opts buildClusterOpts, destRule *config.Config, subset *networking.Subset, service *model.Service,
+) *cluster.Cluster {
+	subsetCluster := cb.buildDFPCluster(
+		model.BuildSubsetKey(model.TrafficDirectionOutbound, subset.Name, service.Hostname, opts.port.Port), service, opts.port)
+	opts.mutable = subsetCluster
+	opts.serviceMTLSMode = cb.req.Push.BestEffortInferServiceMTLSMode(cb.sidecarScope.AuthnPolicies, subset.GetTrafficPolicy(), service, opts.port)
+	opts.policy = util.MergeSubsetTrafficPolicy(opts.policy, subset.TrafficPolicy, opts.port)
+	cb.applyTrafficPolicy(service, opts)
+	cb.applyMetadataExchange(subsetCluster.cluster)
+	subsetCluster.cluster.Metadata = util.AddConfigInfoMetadata(subsetCluster.cluster.Metadata, destRule.Meta)
+	util.AddSubsetToMetadata(subsetCluster.cluster.Metadata, subset.Name)
+	subsetCluster.cluster.Metadata = util.AddALPNOverrideToMetadata(subsetCluster.cluster.Metadata, opts.policy.GetTls().GetMode())
+	return subsetCluster.build()
+}
+
 // applyDestinationRule applies the destination rule if it exists for the Service.
 // It returns the subset clusters if any created as it applies the destination rule.
 func (cb *ClusterBuilder) applyDestinationRule(mc *clusterWrapper, clusterMode ClusterMode, service *model.Service,
@@ -412,9 +437,16 @@ func (cb *ClusterBuilder) applyDestinationRule(mc *clusterWrapper, clusterMode C
 		mc.cluster.Metadata = util.AddALPNOverrideToMetadata(mc.cluster.Metadata, opts.policy.GetTls().GetMode())
 	}
 
-	// DFP clusters don't support subsets - skip subset cluster creation
 	if service.Hostname.IsWildCarded() && service.Resolution == model.DynamicDNS {
-		return nil
+		// DFP clusters only support subsets for TLS on gateways, as on waypoints.
+		if cb.proxyType != model.Router || !features.EnableWildcardHostServiceEntriesForTLS || !port.Protocol.IsTLS() {
+			return nil
+		}
+		subsetClusters := make([]*cluster.Cluster, 0, len(destinationRule.GetSubsets()))
+		for _, subset := range destinationRule.GetSubsets() {
+			subsetClusters = append(subsetClusters, cb.buildDFPSubsetCluster(opts, destRule, subset, service))
+		}
+		return subsetClusters
 	}
 
 	subsetClusters := make([]*cluster.Cluster, 0)
@@ -452,7 +484,7 @@ func applyBaggageMetadataDiscovery(c *cluster.Cluster) {
 }
 
 func addDisableBaggageDiscoveryMetadata(c *cluster.Cluster) {
-	if features.EnableAmbientBaggage {
+	if features.EnableAmbientBaggage && !features.EnableAmbientTLSProxyHTTPMetrics {
 		if c.Metadata == nil {
 			c.Metadata = &core.Metadata{
 				FilterMetadata: map[string]*structpb.Struct{},
@@ -482,6 +514,11 @@ func (cb *ClusterBuilder) buildCluster(name string, discoveryType cluster.Cluste
 		Name:                 name,
 		ClusterDiscoveryType: &cluster.Cluster_Type{Type: discoveryType},
 		CommonLbConfig:       &cluster.Cluster_CommonLbConfig{},
+	}
+	if cs := cb.connectionSettings; cs != nil {
+		if v := safeUint32(cs.GetClusterPerConnectionBufferLimitBytes()); v != nil {
+			c.PerConnectionBufferLimitBytes = v
+		}
 	}
 
 	// Build default alt stat name - This may be overwritten by the MeshConfig options.
@@ -523,10 +560,12 @@ func (cb *ClusterBuilder) buildCluster(name string, discoveryType cluster.Cluste
 			Endpoints:   localityLbEndpoints,
 		}
 	case cluster.Cluster_ORIGINAL_DST:
-		if override, f := service.Attributes.PassthroughTargetPorts[uint32(port.Port)]; f {
+		// Only ServiceEntries with NONE resolution declare an original destination port override.
+		if service.Attributes.ServiceRegistry == provider.External && service.Resolution == model.Passthrough &&
+			port.TargetPort.Type == intstr.Int && port.TargetPort.IntVal > 0 {
 			c.LbConfig = &cluster.Cluster_OriginalDstLbConfig_{
 				OriginalDstLbConfig: &cluster.Cluster_OriginalDstLbConfig{
-					UpstreamPortOverride: wrappers.UInt32(override),
+					UpstreamPortOverride: wrappers.UInt32(uint32(port.TargetPort.IntVal)),
 				},
 			}
 		}
@@ -551,8 +590,9 @@ func (cb *ClusterBuilder) buildCluster(name string, discoveryType cluster.Cluste
 // from the Host/:authority header. Optional TLS origination is applied when OutboundTrafficPolicy tls is configured.
 func (cb *ClusterBuilder) buildAllowAnyDFPCluster(tls *networking.ClientTLSSettings) *clusterWrapper {
 	c := &cluster.Cluster{
-		Name:     util.AllowAnyDynamicDNSCluster,
-		LbPolicy: cluster.Cluster_CLUSTER_PROVIDED,
+		Name:           util.AllowAnyDynamicDNSCluster,
+		LbPolicy:       cluster.Cluster_CLUSTER_PROVIDED,
+		CommonLbConfig: &cluster.Cluster_CommonLbConfig{},
 		ClusterDiscoveryType: &cluster.Cluster_ClusterType{ClusterType: &cluster.Cluster_CustomClusterType{
 			Name: "envoy.clusters.dynamic_forward_proxy",
 			TypedConfig: protoconv.MessageToAny(&dfpcluster.ClusterConfig{
@@ -566,6 +606,11 @@ func (cb *ClusterBuilder) buildAllowAnyDFPCluster(tls *networking.ClientTLSSetti
 		ConnectTimeout: cb.req.Push.Mesh.ConnectTimeout,
 	}
 	c.AltStatName = util.DelimitedStatsPrefix(util.AllowAnyDynamicDNSCluster)
+	if cs := cb.connectionSettings; cs != nil {
+		if v := safeUint32(cs.GetClusterPerConnectionBufferLimitBytes()); v != nil {
+			c.PerConnectionBufferLimitBytes = v
+		}
+	}
 	// Use same protocol options as passthrough cluster
 	httpProtocolOptions := passthroughHttpProtocolOptions
 	if shouldPreserveHeaderCase(cb.proxyMetadata, cb.req.Push) {
@@ -602,8 +647,9 @@ func (cb *ClusterBuilder) buildAllowAnyDFPCluster(tls *networking.ClientTLSSetti
 // and upstream protocol settings.
 func (cb *ClusterBuilder) buildDFPCluster(name string, service *model.Service, port *model.Port) *clusterWrapper {
 	c := &cluster.Cluster{
-		Name:     name,
-		LbPolicy: cluster.Cluster_CLUSTER_PROVIDED,
+		Name:           name,
+		LbPolicy:       cluster.Cluster_CLUSTER_PROVIDED,
+		CommonLbConfig: &cluster.Cluster_CommonLbConfig{},
 		ClusterDiscoveryType: &cluster.Cluster_ClusterType{ClusterType: &cluster.Cluster_CustomClusterType{
 			Name: "envoy.clusters.dynamic_forward_proxy",
 			TypedConfig: protoconv.MessageToAny(&dfpcluster.ClusterConfig{
@@ -619,6 +665,11 @@ func (cb *ClusterBuilder) buildDFPCluster(name string, service *model.Service, p
 
 	// TODO(keithmattix): Use figure out how to do happy eyeballs with dfp clusters
 	c.AltStatName = util.DelimitedStatsPrefix(name)
+	if cs := cb.connectionSettings; cs != nil {
+		if v := safeUint32(cs.GetClusterPerConnectionBufferLimitBytes()); v != nil {
+			c.PerConnectionBufferLimitBytes = v
+		}
+	}
 	ec := newDFPClusterWrapper(c)
 	cb.setUpstreamProtocol(ec, port)
 	return ec

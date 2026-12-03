@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	nethttp "net/http"
 	"net/netip"
 	"regexp"
 	"strconv"
@@ -277,19 +278,31 @@ func ValidateDatadogCollector(d *meshconfig.Tracing_Datadog) error {
 	return ValidateProxyAddress(strings.Replace(d.GetAddress(), "$(HOST_IP)", "127.0.0.1", 1))
 }
 
+// validateConfigMapCredential ensures a configmap:// credential reference matches the namespace of
+// the configuration that references it. An empty configNamespace means the caller has no namespace
+// context (for example ProxyConfig on the agent), in which case the reference cannot be resolved
+// safely and is rejected.
+func validateConfigMapCredential(field, name, configNamespace string) error {
+	if !strings.HasPrefix(name, credentials.KubernetesConfigMapTypeURI) {
+		return nil
+	}
+	rn, err := credentials.ParseResourceName(name, configNamespace, "", "")
+	if err != nil {
+		return fmt.Errorf("invalid configmap:// %s: %v", field, err)
+	}
+	if rn.Namespace != configNamespace || configNamespace == "" {
+		return fmt.Errorf("invalid configmap:// %s: namespace must match the configuration namespace %q", field, configNamespace)
+	}
+	return nil
+}
+
 func ValidateTLS(configNamespace string, settings *networking.ClientTLSSettings) (errs error) {
 	if settings == nil {
 		return errs
 	}
 
-	if settings.CredentialName != "" && strings.HasPrefix(settings.CredentialName, credentials.KubernetesConfigMapTypeURI) {
-		rn, err := credentials.ParseResourceName(settings.CredentialName, configNamespace, "", "")
-		if err != nil {
-			errs = AppendErrors(errs, fmt.Errorf("invalid configmap:// credentialName: %v", err))
-		} else if rn.Namespace != configNamespace || configNamespace == "" {
-			errs = AppendErrors(errs, fmt.Errorf("invalid configmap:// credentialName: namespace must match the configuration namespace %q", configNamespace))
-		}
-	}
+	errs = AppendErrors(errs, validateConfigMapCredential("credentialName", settings.CredentialName, configNamespace))
+	errs = AppendErrors(errs, validateConfigMapCredential("caCertCredentialName", settings.CaCertCredentialName, configNamespace))
 
 	if settings.GetInsecureSkipVerify().GetValue() {
 		if settings.Mode == networking.ClientTLSSettings_SIMPLE {
@@ -305,6 +318,25 @@ func ValidateTLS(configNamespace string, settings *networking.ClientTLSSettings)
 			if settings.CaCertificates != "" || settings.SubjectAltNames != nil {
 				errs = AppendErrors(errs, fmt.Errorf("cannot specify CaCertificates or SubjectAltNames when InsecureSkipVerify is set true"))
 			}
+		}
+
+		// Unlike CredentialName, CaCertCredentialName unambiguously supplies a CA, so it conflicts
+		// with InsecureSkipVerify in every mode.
+		if settings.CaCertCredentialName != "" {
+			errs = AppendErrors(errs, fmt.Errorf("cannot specify CaCertCredentialName when InsecureSkipVerify is set true"))
+		}
+	}
+
+	// This validation for caCertCredentialName must precede the early return below.
+	if settings.CaCertCredentialName != "" {
+		if settings.Mode != networking.ClientTLSSettings_SIMPLE && settings.Mode != networking.ClientTLSSettings_MUTUAL {
+			errs = AppendErrors(errs, fmt.Errorf("caCertCredentialName is only supported for SIMPLE and MUTUAL TLS modes"))
+		}
+		if settings.CaCertificates != "" {
+			errs = AppendErrors(errs, fmt.Errorf("cannot specify both caCertificates and caCertCredentialName"))
+		}
+		if settings.CaCrl != "" {
+			errs = AppendErrors(errs, fmt.Errorf("CRL is not supported with caCertCredentialName. CRL has to be specified in the credential"))
 		}
 	}
 
@@ -935,6 +967,97 @@ func validatePercent(val int32) error {
 	return nil
 }
 
+// envoy supported retry on header values
+var supportedRetryOnPolicies = sets.New(
+	// 'x-envoy-retry-on' supported policies:
+	// https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter.html#x-envoy-retry-on
+	"5xx",
+	"gateway-error",
+	"reset",
+	"reset-before-request",
+	"connect-failure",
+	"retriable-4xx",
+	"refused-stream",
+	"retriable-status-codes",
+	"retriable-headers",
+	"envoy-ratelimited",
+	"http3-post-connect-failure",
+
+	// 'x-envoy-retry-grpc-on' supported policies:
+	// https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter#x-envoy-retry-grpc-on
+	"cancelled",
+	"deadline-exceeded",
+	"internal",
+	"resource-exhausted",
+	"unavailable",
+)
+
+// ValidateHTTPRetry checks that an HTTP retry policy is well-formed. It is shared by the
+// VirtualService retry policy and the mesh-wide default retry policies, which reuse the same type.
+func ValidateHTTPRetry(retries *networking.HTTPRetry) (errs error) {
+	if retries == nil {
+		return errs
+	}
+
+	if retries.Attempts < 0 {
+		errs = multierror.Append(errs, errors.New("attempts cannot be negative"))
+	}
+
+	if retries.Attempts == 0 && (retries.PerTryTimeout != nil || retries.RetryOn != "" || retries.RetryRemoteLocalities != nil) {
+		errs = AppendErrors(errs, errors.New("http retry policy configured when attempts are set to 0 (disabled)"))
+	}
+
+	if retries.PerTryTimeout != nil {
+		errs = AppendErrors(errs, ValidateDuration(retries.PerTryTimeout))
+	}
+	if retries.RetryOn != "" {
+		retryOnPolicies := strings.Split(retries.RetryOn, ",")
+		for _, policy := range retryOnPolicies {
+			// Try converting it to an integer to see if it's a valid HTTP status code.
+			i, _ := strconv.Atoi(policy)
+
+			if nethttp.StatusText(i) == "" && !supportedRetryOnPolicies.Contains(policy) {
+				errs = AppendErrors(errs, fmt.Errorf("%q is not a valid retryOn policy", policy))
+			}
+		}
+	}
+	if retries.Backoff != nil {
+		errs = AppendErrors(errs, ValidateDuration(retries.Backoff))
+	}
+
+	return errs
+}
+
+// validateMeshConfigDefaultInboundHTTPRetryPolicy validates the mesh-wide default retry policy
+// applied to inbound routes on sidecars. Only `attempts`, `retryOn` and `backoff` are honored
+// there: an inbound route always targets the single local application cluster, so the per-try
+// timeout and host selection settings are meaningless and silently ignored.
+func validateMeshConfigDefaultInboundHTTPRetryPolicy(retry *networking.HTTPRetry) (v Validation) {
+	if retry == nil {
+		return v
+	}
+	v = AppendValidation(v, multierror.Prefix(ValidateHTTPRetry(retry), "invalid default inbound http retry policy:"))
+
+	// `attempts: 0` disables the policy mesh-wide, so configuring anything else alongside it is
+	// contradictory. ValidateHTTPRetry already covers the other fields, but not backoff, which
+	// does apply to inbound routes.
+	if retry.Attempts == 0 && retry.Backoff != nil {
+		v = AppendValidation(v, errors.New("invalid default inbound http retry policy: "+
+			"backoff configured when attempts are set to 0 (disabled)"))
+	}
+
+	if retry.PerTryTimeout != nil {
+		v = AppendWarningf(v, "perTryTimeout is ignored by the default inbound http retry policy")
+	}
+	if retry.RetryRemoteLocalities != nil {
+		v = AppendWarningf(v, "retryRemoteLocalities is ignored by the default inbound http retry policy")
+	}
+	if retry.RetryIgnorePreviousHosts != nil {
+		v = AppendWarningf(v, "retryIgnorePreviousHosts is ignored by the default inbound http retry policy")
+	}
+	return v
+}
+
 // ValidateMeshConfig checks that the mesh config is well-formed
 func ValidateMeshConfig(mesh *meshconfig.MeshConfig) (Warning, error) {
 	v := Validation{}
@@ -976,6 +1099,8 @@ func ValidateMeshConfig(mesh *meshconfig.MeshConfig) (Warning, error) {
 	v = AppendValidation(v, ValidateMeshTLSDefaults(mesh))
 
 	v = AppendValidation(v, validateMeshConfigDefaultTrafficPolicy(mesh.GetDefaultTrafficPolicy()))
+
+	v = AppendValidation(v, validateMeshConfigDefaultInboundHTTPRetryPolicy(mesh.GetDefaultInboundHttpRetryPolicy()))
 
 	return v.Unwrap()
 }
@@ -1143,7 +1268,7 @@ func validateConnectionSettings(cs *meshconfig.ProxyConfig_ConnectionSettings) e
 	if v := cs.GetHttp2InitialConnectionWindowSize(); v != nil && v.GetValue() < 65535 {
 		errs = multierror.Append(errs, errors.New("http2_initial_connection_window_size must be at least 65535"))
 	}
-	// TODO: ListenerConnectionLimit and GlobalDownstreamConnectionLimit are validated here but wired in later PR (listener limits).
+	// TODO: ListenerConnectionLimit is validated here but wired in a later PR (listener limits).
 	if v := cs.GetListenerConnectionLimit(); v != nil && v.GetValue() <= 0 {
 		errs = multierror.Append(errs, errors.New("listener_connection_limit must be positive"))
 	}

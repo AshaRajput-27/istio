@@ -130,6 +130,10 @@ func NewCredentialsController(kc kube.Client, handlers []func(typ kind.Kind, nam
 }
 
 func (s *CredentialsController) Close() {
+	// A nil controller is stored for remote clusters when the remote credentials controller is disabled.
+	if s == nil {
+		return
+	}
 	s.secrets.ShutdownHandlers()
 	if s.configMaps != nil {
 		s.configMaps.ShutdownHandlers()
@@ -137,6 +141,10 @@ func (s *CredentialsController) Close() {
 }
 
 func (s *CredentialsController) HasSynced() bool {
+	// A disabled (nil) controller has nothing to sync.
+	if s == nil {
+		return true
+	}
 	synced := s.secrets.HasSynced()
 	if s.configMaps != nil {
 		synced = synced && s.configMaps.HasSynced()
@@ -202,6 +210,12 @@ func (s *CredentialsController) Authorize(serviceAccount, namespace string) erro
 					Resource:  "secrets",
 				},
 				User: user,
+				// Groups must be sent alongside the user, otherwise RoleBindings and
+				// ClusterRoleBindings that grant access to a group are not evaluated and the
+				// review comes back denied. These are the groups the Kubernetes API server
+				// assigns to every service account. system:authenticated is intentionally
+				// excluded: it covers every authenticated identity, not just service accounts.
+				Groups: sa.MakeGroupNames(namespace),
 			},
 		}, metav1.CreateOptions{})
 		if err != nil {

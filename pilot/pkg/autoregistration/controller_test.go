@@ -17,7 +17,6 @@ package autoregistration
 import (
 	"fmt"
 	"math"
-	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +25,7 @@ import (
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	"github.com/google/go-cmp/cmp"
 	"github.com/hashicorp/go-multierror"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kubetypes "k8s.io/apimachinery/pkg/types"
 
@@ -50,7 +50,7 @@ import (
 )
 
 func init() {
-	features.WorkloadEntryCleanupGracePeriod = 50 * time.Millisecond
+	features.WorkloadEntryCleanupGracePeriod = 500 * time.Millisecond
 }
 
 var _ connection = &fakeConn{}
@@ -164,8 +164,8 @@ var (
 )
 
 func TestNonAutoRegisteredWorkloads(t *testing.T) {
-	store := memory.NewController(memory.Make(collections.All))
 	stop := test.NewStop(t)
+	store := memory.NewController(collections.All, false)
 	go store.Run(stop)
 	c := NewController(store, "", time.Duration(math.MaxInt64))
 	createOrFail(t, store, wgA)
@@ -193,8 +193,8 @@ func TestNonAutoRegisteredWorkloads(t *testing.T) {
 // consistent with gRPC's keepalive.ServerParameters.MaxConnectionAge, rather than as an
 // immediate cutoff that would cause connected WorkloadEntries to be treated as leaked.
 func TestNewControllerZeroMaxConnAge(t *testing.T) {
-	store := memory.NewController(memory.Make(collections.All))
 	stop := test.NewStop(t)
+	store := memory.NewController(collections.All, false)
 	go store.Run(stop)
 	c := NewController(store, "pilot-1", 0)
 	go c.Run(stop)
@@ -260,7 +260,8 @@ func TestAutoregistrationLifecycle(t *testing.T) {
 		})
 		t.Run("same instance: connect before disconnect ", func(t *testing.T) {
 			// reconnect, ensure entry is there with the same instance id
-			p1conn2 = makeConn(p, p1conn1.ConnectedAt().Add(10*time.Millisecond))
+			time.Sleep(10 * time.Millisecond)
+			p1conn2 = makeConn(p, time.Now())
 			c1.OnConnect(p1conn2)
 			// disconnect (associated with original connect, not the reconnect)
 			// make sure entry is still there with disconnect meta
@@ -369,8 +370,8 @@ func TestAutoregistrationLifecycle(t *testing.T) {
 
 func TestAutoregistrationDisabled(t *testing.T) {
 	test.SetForTest(t, &features.WorkloadEntryAutoRegistration, false)
-	store := memory.NewController(memory.Make(collections.All))
 	stop := test.NewStop(t)
+	store := memory.NewController(collections.All, false)
 	go store.Run(stop)
 	createOrFail(t, store, weB)
 
@@ -552,8 +553,8 @@ func TestWorkloadEntryFromGroupHBONE(t *testing.T) {
 }
 
 func TestNonAutoregisteredWorkloads_UnsuitableForHealthChecks_WorkloadEntryNotFound(t *testing.T) {
-	store := memory.NewController(memory.Make(collections.All))
 	stop := test.NewStop(t)
+	store := memory.NewController(collections.All, false)
 	go store.Run(stop)
 	createOrFail(t, store, weB)
 
@@ -598,8 +599,8 @@ func TestNonAutoregisteredWorkloads_UnsuitableForHealthChecks_ShouldNotBeTreated
 		t.Run(tc.name, func(t *testing.T) {
 			we := tc.we()
 
-			store := memory.NewController(memory.Make(collections.All))
 			stop := test.NewStop(t)
+			store := memory.NewController(collections.All, false)
 			go store.Run(stop)
 			createOrFail(t, store, we)
 
@@ -629,8 +630,8 @@ func TestNonAutoregisteredWorkloads_SuitableForHealthChecks_ShouldBeTreatedAsCon
 			we := weB.DeepCopy()
 			we.Annotations["proxy.istio.io/health-checks-enabled"] = value
 
-			store := memory.NewController(memory.Make(collections.All))
 			stop := test.NewStop(t)
+			store := memory.NewController(collections.All, false)
 			go store.Run(stop)
 			createOrFail(t, store, we)
 
@@ -798,7 +799,7 @@ func TestNonAutoregisteredWorkloads_SuitableForHealthChecks_ShouldUpdateHealthCo
 }
 
 func setup(t *testing.T) (*Controller, *Controller, model.ConfigStoreController) {
-	store := memory.NewController(memory.Make(collections.All))
+	store := memory.NewController(collections.All, false)
 	c1 := NewController(store, "pilot-1", time.Duration(math.MaxInt64))
 	c2 := NewController(store, "pilot-2", time.Duration(math.MaxInt64))
 	createOrFail(t, store, wgA)
@@ -841,7 +842,7 @@ func checkEntry(
 	we := cfg.Spec.(*v1alpha3.WorkloadEntry)
 
 	// check workload entry specific fields
-	if !reflect.DeepEqual(we.Ports, tmpl.Template.Ports) {
+	if !apiequality.Semantic.DeepEqual(we.Ports, tmpl.Template.Ports) {
 		err = multierror.Append(err, fmt.Errorf("expected ports from WorkloadGroup"))
 	}
 	if we.Address != proxy.IPAddresses[0] {
@@ -879,7 +880,7 @@ func checkEntry(
 	}
 
 	// check all labels are copied to the WorkloadEntry
-	if !reflect.DeepEqual(cfg.Labels, we.Labels) {
+	if !apiequality.Semantic.DeepEqual(cfg.Labels, we.Labels) {
 		err = multierror.Append(err, fmt.Errorf("spec labels on WorkloadEntry should match meta labels"))
 	}
 	for k, v := range tmpl.Template.Labels {

@@ -91,8 +91,8 @@ import (
 	istiofake "istio.io/client-go/pkg/clientset/versioned/fake"
 	"istio.io/istio/pkg/cluster"
 	"istio.io/istio/pkg/config"
-	"istio.io/istio/pkg/config/schema/collections"
 	"istio.io/istio/pkg/config/schema/gvk"
+	"istio.io/istio/pkg/config/schema/gvr"
 	"istio.io/istio/pkg/kube/informerfactory"
 	"istio.io/istio/pkg/kube/kubetypes"
 	"istio.io/istio/pkg/kube/mcs"
@@ -115,6 +115,10 @@ const (
 type Client interface {
 	// RESTConfig returns the Kubernetes rest.Config used to configure the clients.
 	RESTConfig() *rest.Config
+
+	// RawRESTClient returns a shared REST client rooted at the Kubernetes server URL.
+	// This may be nil for fake clients.
+	RawRESTClient() rest.Interface
 
 	// Ext returns the API extensions client.
 	Ext() kubeExtClient.Interface
@@ -199,6 +203,10 @@ type CLIClient interface {
 
 	// PodExec takes a command and the pod data to run the command in the specified pod.
 	PodExec(podName, podNamespace, container string, command string) (stdout string, stderr string, err error)
+
+	// PodExecStream runs the commands in the specified pod like PodExecCommands, but copies stdout to the
+	// given writer as it arrives instead of buffering it. Use it for commands with large output.
+	PodExecStream(ctx context.Context, podName, podNamespace, container string, commands []string, stdout io.Writer) (stderr string, err error)
 
 	// PodLogs retrieves the logs for the given pod.
 	PodLogs(ctx context.Context, podName string, podNamespace string, container string, previousLog bool) (string, error)
@@ -321,10 +329,10 @@ func NewErroringFakeClient(objects ...runtime.Object) CLIClient {
 	}
 
 	c.informerFactory = informerfactory.NewSharedInformerFactory()
-	s := FakeIstioScheme
+	s := FakeIstioScheme.MustGet()
 
 	c.metadata = metadatafake.NewSimpleMetadataClient(s)
-	c.dynamic = dynamicfake.NewSimpleDynamicClient(s)
+	c.dynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(fakeDynamicScheme.MustGet(), nil)
 	c.istio = setupFakeClient(istiofake.NewSimpleClientset(), "istio", objects)
 	c.gatewayapi = setupFakeClient(gatewayapifake.NewSimpleClientset(), "gateway", objects)                     //nolint:staticcheck,lll // SA1019: as NewSimpleClientset breaks
 	c.gatewayapiinference = setupFakeClient(gatewayapiinferencefake.NewSimpleClientset(), "inference", objects) //nolint:staticcheck,lll // SA1019: as NewSimpleClientset breaks
@@ -390,10 +398,10 @@ func NewFakeClient(objects ...runtime.Object) CLIClient {
 	}
 
 	c.informerFactory = informerfactory.NewSharedInformerFactory()
-	s := FakeIstioScheme
+	s := FakeIstioScheme.MustGet()
 
 	c.metadata = metadatafake.NewSimpleMetadataClient(s)
-	c.dynamic = dynamicfake.NewSimpleDynamicClient(s)
+	c.dynamic = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(fakeDynamicScheme.MustGet(), nil)
 	c.istio = setupFakeClient(istiofake.NewSimpleClientset(), "istio", objects)
 	c.gatewayapi = setupFakeClient(gatewayapifake.NewSimpleClientset(), "gateway", objects)                     //nolint:staticcheck,lll // SA1019: as NewSimpleClientset breaks
 	c.gatewayapiinference = setupFakeClient(gatewayapiinferencefake.NewSimpleClientset(), "inference", objects) //nolint:staticcheck,lll // SA1019: as NewSimpleClientset breaks
@@ -543,6 +551,7 @@ type client struct {
 	// These may be set only when creating an extended client.
 	revision              string
 	restClient            *rest.RESTClient
+	rawRestClient         *rest.RESTClient
 	discoveryClient       discovery.CachedDiscoveryInterface
 	mapper                meta.ResettableRESTMapper
 	defaultApplyNamespace string
@@ -554,6 +563,9 @@ type client struct {
 
 	// http is a client for HTTP requests
 	http *http.Client
+
+	// restHTTPClient is the HTTP client the Kubernetes clientsets share.
+	restHTTPClient *http.Client
 }
 
 // newClientInternal creates a Kubernetes client from the given factory.
@@ -572,7 +584,23 @@ func newClientInternal(clientFactory *clientFactory, opts ...ClientOption) (*cli
 		opt(&c)
 	}
 
-	c.restClient, err = clientFactory.RESTClient()
+	// Share the factory's connection pool. The copy keeps a timeout set by a ClientOption.
+	sharedHTTPClient, err := clientFactory.HTTPClient()
+	if err != nil {
+		return nil, err
+	}
+	httpClient := *sharedHTTPClient
+	httpClient.Timeout = c.config.Timeout
+	c.restHTTPClient = &httpClient
+
+	c.restClient, err = rest.RESTClientForConfigAndClient(c.config, c.restHTTPClient)
+	if err != nil {
+		return nil, err
+	}
+	rawConfig := rest.CopyConfig(c.config)
+	rawConfig.APIPath = ""
+	rawConfig.GroupVersion = &schema.GroupVersion{}
+	c.rawRestClient, err = rest.UnversionedRESTClientForConfigAndClient(rawConfig, c.restHTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -588,37 +616,37 @@ func newClientInternal(clientFactory *clientFactory, opts ...ClientOption) (*cli
 
 	c.informerFactory = informerfactory.NewSharedInformerFactory()
 
-	c.kube, err = kubernetes.NewForConfig(c.config)
+	c.kube, err = kubernetes.NewForConfigAndClient(c.config, c.restHTTPClient)
 	if err != nil {
 		return nil, err
 	}
 
-	c.metadata, err = metadata.NewForConfig(c.config)
+	c.metadata, err = metadata.NewForConfigAndClient(c.config, c.restHTTPClient)
 	if err != nil {
 		return nil, err
 	}
 
-	c.dynamic, err = dynamic.NewForConfig(c.config)
+	c.dynamic, err = dynamic.NewForConfigAndClient(c.config, c.restHTTPClient)
 	if err != nil {
 		return nil, err
 	}
 
-	c.istio, err = istioclient.NewForConfig(c.config)
+	c.istio, err = istioclient.NewForConfigAndClient(c.config, c.restHTTPClient)
 	if err != nil {
 		return nil, err
 	}
 
-	c.gatewayapi, err = gatewayapiclient.NewForConfig(c.config)
+	c.gatewayapi, err = gatewayapiclient.NewForConfigAndClient(c.config, c.restHTTPClient)
 	if err != nil {
 		return nil, err
 	}
 
-	c.gatewayapiinference, err = gatewayapiinferenceclient.NewForConfig(c.config)
+	c.gatewayapiinference, err = gatewayapiinferenceclient.NewForConfigAndClient(c.config, c.restHTTPClient)
 	if err != nil {
 		return nil, err
 	}
 
-	c.extSet, err = kubeExtClient.NewForConfig(c.config)
+	c.extSet, err = kubeExtClient.NewForConfigAndClient(c.config, c.restHTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -638,7 +666,9 @@ func newClientInternal(clientFactory *clientFactory, opts ...ClientOption) (*cli
 			restConfig.Timeout = time.Second * 5
 		}
 
-		kubeClient, err := kubernetes.NewForConfig(restConfig)
+		versionHTTPClient := httpClient
+		versionHTTPClient.Timeout = restConfig.Timeout
+		kubeClient, err := kubernetes.NewForConfigAndClient(restConfig, &versionHTTPClient)
 		if err == nil {
 			clientWithTimeout = kubeClient
 		}
@@ -721,6 +751,15 @@ func (c *client) RESTConfig() *rest.Config {
 	}
 	cpy := *c.config
 	return &cpy
+}
+
+// RawRESTClient returns a shared REST client rooted at the Kubernetes server URL.
+func (c *client) RawRESTClient() rest.Interface {
+	if c.rawRestClient == nil {
+		// Avoid returning a typed nil
+		return nil
+	}
+	return c.rawRestClient
 }
 
 func (c *client) Ext() kubeExtClient.Interface {
@@ -918,6 +957,14 @@ func (c *client) Revision() string {
 }
 
 func (c *client) PodExecCommands(podName, podNamespace, container string, commands []string) (stdout, stderr string, err error) {
+	var stdoutBuf bytes.Buffer
+	stderr, err = c.PodExecStream(context.Background(), podName, podNamespace, container, commands, &stdoutBuf)
+	return stdoutBuf.String(), stderr, err
+}
+
+func (c *client) PodExecStream(ctx context.Context, podName, podNamespace, container string, commands []string,
+	stdout io.Writer,
+) (stderr string, err error) {
 	defer func() {
 		if err != nil {
 			if len(stderr) > 0 {
@@ -947,11 +994,11 @@ func (c *client) PodExecCommands(podName, podNamespace, container string, comman
 
 	wrapper, upgrader, err := roundTripperFor(c.config)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	exec, err := remotecommand.NewSPDYExecutorForTransports(wrapper, spdy.NewUpgraderForStreaming(upgrader), "POST", req.URL())
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 
 	// Fallback executor is default, unless feature flag is explicitly disabled.
@@ -959,27 +1006,26 @@ func (c *client) PodExecCommands(podName, podNamespace, container string, comman
 		// WebSocketExecutor must be "GET" method as described in RFC 6455 Sec. 4.1 (page 17).
 		websocketExec, err := remotecommand.NewWebSocketExecutor(c.config, "GET", req.URL().String())
 		if err != nil {
-			return "", "", err
+			return "", err
 		}
 		exec, err = remotecommand.NewFallbackExecutor(websocketExec, exec, func(err error) bool {
 			return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
 		})
 		if err != nil {
-			return "", "", err
+			return "", err
 		}
 	}
 
-	var stdoutBuf, stderrBuf bytes.Buffer
-	err = exec.StreamWithContext(context.Background(), remotecommand.StreamOptions{
+	var stderrBuf bytes.Buffer
+	err = exec.StreamWithContext(ctx, remotecommand.StreamOptions{
 		Stdin:  nil,
-		Stdout: &stdoutBuf,
+		Stdout: stdout,
 		Stderr: &stderrBuf,
 		Tty:    false,
 	})
 
-	stdout = stdoutBuf.String()
 	stderr = stderrBuf.String()
-	return stdout, stderr, err
+	return stderr, err
 }
 
 func (c *client) PodExec(podName, podNamespace, container string, command string) (stdout, stderr string, err error) {
@@ -1133,7 +1179,8 @@ func (c *client) GetIstioVersions(ctx context.Context, namespace string) (*versi
 		monitoringPort := FindIstiodMonitoringPort(&pod)
 		result, err := c.portForwardRequest(ctx, pod.Name, pod.Namespace, http.MethodGet, "/version", monitoringPort)
 		if err != nil {
-			errs = multierror.Append(errs,
+			errs = multierror.Append(
+				errs,
 				fmt.Errorf("error port-forwarding into %s.%s: %v", pod.Namespace, pod.Name, err),
 				err,
 			)
@@ -1462,11 +1509,8 @@ func (c *client) DynamicClientFor(g schema.GroupVersionKind, obj *unstructured.U
 }
 
 func (c *client) bestEffortToGVR(g schema.GroupVersionKind, obj *unstructured.Unstructured, namespace string) (schema.GroupVersionResource, bool) {
-	if s, f := collections.All.FindByGroupVersionAliasesKind(config.FromKubernetesGVK(g)); f {
-		gvr := s.GroupVersionResource()
-		// Might have been an alias, assign back the correct version
-		gvr.Version = g.Version
-		return gvr, !s.IsClusterScoped()
+	if r, f := gvk.ToGVR(config.FromKubernetesGVK(g)); f {
+		return r, !gvr.IsClusterScoped(r)
 	}
 	if c.mapper != nil {
 		// Fallback to dynamic lookup
@@ -1487,13 +1531,32 @@ var (
 	IstioCodec  = serializer.NewCodecFactory(IstioScheme)
 )
 
+// fakeDynamicScheme is the unstructured counterpart of FakeIstioScheme, which
+// dynamicfake.NewSimpleDynamicClient would otherwise rebuild for every fake client.
+// The fake dynamic client only reads its scheme, so all fake clients can share it.
+var fakeDynamicScheme = lazy.New(func() (*runtime.Scheme, error) {
+	s := FakeIstioScheme.MustGet()
+	us := runtime.NewScheme()
+	for gvk := range s.AllKnownTypes() {
+		if us.Recognizes(gvk) {
+			continue
+		}
+		if strings.HasSuffix(gvk.Kind, "List") {
+			us.AddKnownTypeWithName(gvk, &unstructured.UnstructuredList{})
+			continue
+		}
+		us.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+	}
+	return us, nil
+})
+
 // FakeIstioScheme is an IstioScheme that has List type registered.
-var FakeIstioScheme = func() *runtime.Scheme {
+var FakeIstioScheme = lazy.New(func() (*runtime.Scheme, error) {
 	s := istioScheme()
 	// Workaround https://github.com/kubernetes/kubernetes/issues/107823
 	s.AddKnownTypeWithName(schema.GroupVersionKind{Group: "fake-metadata-client-group", Version: "v1", Kind: "List"}, &metav1.List{})
-	return s
-}()
+	return s, nil
+})
 
 func istioScheme() *runtime.Scheme {
 	scheme := runtime.NewScheme()

@@ -91,6 +91,8 @@ type ControllerOptions struct {
 	Client          kube.Client
 	ClusterID       cluster.ID
 	SystemNamespace string
+	// Revision selects the remote mesh ConfigMap (istio or istio-<revision>).
+	Revision        string
 	MeshConfig      meshwatcher.WatcherCollection
 	ClientBuilder   ClientBuilder
 	ConfigOverrides []func(*rest.Config)
@@ -112,10 +114,11 @@ type Controller struct {
 
 	cs *ClusterStore
 
-	meshWatcher meshwatcher.WatcherCollection
-	debugger    *krt.DebugHandler
-	stop        chan struct{}
-	handlers    []handler
+	meshWatcher       meshwatcher.WatcherCollection
+	meshConfigMapName string
+	debugger          *krt.DebugHandler
+	stop              chan struct{}
+	handlers          []handler
 
 	clusters krt.Collection[*Cluster]
 }
@@ -172,12 +175,13 @@ func NewController(opts ControllerOptions) *Controller {
 			initialSyncTimeout:       atomic.NewBool(false),
 			remoteClusterCollections: atomic.NewPointer[remoteClusterCollections](nil),
 		},
-		cs:              NewClustersStore(),
-		source:          source,
-		configOverrides: opts.ConfigOverrides,
-		meshWatcher:     opts.MeshConfig,
-		debugger:        opts.Debugger,
-		stop:            make(chan struct{}),
+		cs:                NewClustersStore(),
+		source:            source,
+		configOverrides:   opts.ConfigOverrides,
+		meshWatcher:       opts.MeshConfig,
+		meshConfigMapName: meshConfigMapName(opts.Revision),
+		debugger:          opts.Debugger,
+		stop:              make(chan struct{}),
 	}
 
 	if opts.ClientBuilder != nil {
@@ -205,19 +209,19 @@ func NewController(opts ControllerOptions) *Controller {
 	// The client's ObjectFilter is already set by the caller (server.go / fake.go).
 	clusterOpts := krt.NewOptionsBuilder(controller.stop, fmt.Sprintf("cluster[%s]", opts.ClusterID), opts.Debugger)
 	controller.configCluster.remoteClusterCollections.Store(
-		buildClusterCollections(opts.Client, opts.ClusterID, clusterOpts),
+		buildClusterCollections(opts.Client, opts.ClusterID, meshwatcher.NewRestrictedCollection(opts.MeshConfig, nil, 0, clusterOpts), clusterOpts),
 	)
 
 	return controller
 }
 
 func (c *Controller) buildClustersCollection(optsBuilder krt.OptionsBuilder) {
-	// Wait for the remote config source to sync and mark the cluster store as ready.
+	// Wait for the remote config source, queue and cluster store to sync and then mark the cluster store as ready.
 	// Run() also waits on the same source before starting the queue; this goroutine
 	// separately gates the KRT-backed clusters collection on source sync.
 	// For the file-backed source, sync will not begin until Run() calls Start().
 	go func() {
-		if !kube.WaitForCacheSync("multicluster remote config source", c.stop, c.source.HasSynced) {
+		if !kube.WaitForCacheSync("multicluster remote config source", c.stop, c.source.HasSynced, c.queue.HasSynced, c.cs.HasSynced) {
 			log.Errorf("Timed out waiting for remote config source to sync")
 		}
 		c.cs.MarkSynced()
@@ -236,19 +240,11 @@ func (c *Controller) buildClustersCollection(optsBuilder krt.OptionsBuilder) {
 	}, optsBuilder.WithName("RemoteClusters")...)
 }
 
-// Clusters returns the krt collection of remote Clusters.
-func (c *Controller) Clusters() krt.Collection[*Cluster] {
-	return c.clusters
-}
-
-// ConfigCluster returns the local/config cluster.
-func (c *Controller) ConfigCluster() *Cluster {
-	return c.configCluster
-}
-
-// ClusterStore returns the underlying ClusterStore.
-func (c *Controller) ClusterStore() *ClusterStore {
-	return c.cs
+// ConfigCluster returns a collections view of the local/config cluster. Unlike remote clusters, the
+// config cluster lives for the lifetime of the process, so collections derived from it need no
+// special teardown. See ClusterCollections.
+func (c *Controller) ConfigCluster() ClusterCollections {
+	return ClusterCollections{cluster: c.configCluster}
 }
 
 type ComponentBuilder interface {
@@ -407,6 +403,8 @@ func (c *Controller) createRemoteCluster(secretKey types.NamespacedName, kubeCon
 		ID:                       cluster.ID(clusterID),
 		Client:                   clients,
 		SourceSecret:             secretKey,
+		systemNamespace:          c.namespace,
+		meshConfigMapName:        c.meshConfigMapName,
 		stop:                     make(chan struct{}),
 		initialSync:              atomic.NewBool(false),
 		initialSyncTimeout:       atomic.NewBool(false),
@@ -550,4 +548,12 @@ func (c *Controller) ListClusters() []cluster.ID {
 	return slices.Map(sets.SortedList(c.cs.clusters), func(e string) cluster.ID {
 		return cluster.ID(e)
 	})
+}
+
+// meshConfigMapName resolves the revision-specific remote mesh ConfigMap.
+func meshConfigMapName(revision string) string {
+	if revision == "" || revision == "default" {
+		return "istio"
+	}
+	return "istio-" + revision
 }

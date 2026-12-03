@@ -19,7 +19,6 @@ package ambient
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -59,8 +58,9 @@ import (
 
 func TestWaypointStatus(t *testing.T) {
 	framework.
-		NewTest(t).
+		NewFullTest(t).
 		Run(func(t framework.TestContext) {
+			skipIfGatewayAPIUnsupported(t)
 			t.NewSubTest("gateway class").Run(func(t framework.TestContext) {
 				client := t.Clusters().Default().GatewayAPI().GatewayV1().GatewayClasses()
 
@@ -111,6 +111,7 @@ func TestWaypoint(t *testing.T) {
 	framework.
 		NewTest(t).
 		Run(func(t framework.TestContext) {
+			skipIfGatewayAPIUnsupported(t)
 			nsConfig := namespace.NewOrFail(t, namespace.Config{
 				Prefix: "waypoint",
 				Inject: false,
@@ -186,16 +187,12 @@ func TestWaypoint(t *testing.T) {
 			})
 			retry.UntilSuccessOrFail(t, func() error {
 				for _, name := range []string{"w1", "w2"} {
-					if err := checkWaypointIsReady(t, nsConfig.Name(), name); err != nil {
-						if !errors.Is(err, kubetest.ErrNoPodsFetched) {
-							return fmt.Errorf("failed to check gateway status: %v", err)
-						}
-					} else {
-						return fmt.Errorf("failed to delete multiple gateways: %s not cleaned up", name)
+					if err := checkWaypointIsDeleted(t, nsConfig.Name(), name); err != nil {
+						return fmt.Errorf("failed to delete multiple gateways: %v", err)
 					}
 				}
 				return nil
-			}, retry.Timeout(15*time.Second), retry.BackoffDelay(time.Millisecond*100))
+			}, retry.Timeout(30*time.Second), retry.BackoffDelay(time.Millisecond*100))
 
 			// delete all waypoints in namespace, so w3 should be deleted
 			istioctl.NewOrFail(t, istioctl.Config{}).InvokeOrFail(t, []string{
@@ -206,14 +203,11 @@ func TestWaypoint(t *testing.T) {
 				"--all",
 			})
 			retry.UntilSuccessOrFail(t, func() error {
-				if err := checkWaypointIsReady(t, nsConfig.Name(), "w3"); err != nil {
-					if errors.Is(err, kubetest.ErrNoPodsFetched) {
-						return nil
-					}
-					return fmt.Errorf("failed to check gateway status: %v", err)
+				if err := checkWaypointIsDeleted(t, nsConfig.Name(), "w3"); err != nil {
+					return fmt.Errorf("failed to clean up gateway in namespace %s: %v", nsConfig.Name(), err)
 				}
-				return fmt.Errorf("failed to clean up gateway in namespace: %s", nsConfig.Name())
-			}, retry.Timeout(15*time.Second), retry.BackoffDelay(time.Millisecond*100))
+				return nil
+			}, retry.Timeout(30*time.Second), retry.BackoffDelay(time.Millisecond*100))
 		})
 }
 
@@ -227,10 +221,29 @@ func checkWaypointIsReadyInCluster(c cluster.Cluster, ns, name string) error {
 	return err
 }
 
+// checkWaypointIsDeleted passes once every pod of the waypoint is gone or terminating.
+// Actual pod removal waits on container runtime cleanup, which can stall for tens of
+// seconds on loaded CI hosts and is not what the delete command is responsible for.
+func checkWaypointIsDeleted(t framework.TestContext, ns, name string) error {
+	pods, err := t.AllClusters()[0].Kube().CoreV1().Pods(ns).List(context.Background(), metav1.ListOptions{
+		LabelSelector: label.IoK8sNetworkingGatewayGatewayName.Name + "=" + name,
+	})
+	if err != nil {
+		return err
+	}
+	for _, p := range pods.Items {
+		if p.DeletionTimestamp == nil {
+			return fmt.Errorf("%s not cleaned up, pod %s is not terminating", name, p.Name)
+		}
+	}
+	return nil
+}
+
 func TestSimpleHTTPSandwich(t *testing.T) {
 	framework.
-		NewTest(t).
+		NewFullTest(t).
 		Run(func(t framework.TestContext) {
+			skipIfGatewayAPIUnsupported(t)
 			config := `
 apiVersion: networking.istio.io/v1beta1
 kind: ProxyConfig
@@ -451,6 +464,7 @@ func TestWaypointDNS(t *testing.T) {
 	framework.
 		NewTest(t).
 		Run(func(t framework.TestContext) {
+			skipIfGatewayAPIUnsupported(t)
 			t.NewSubTest("without waypoint").Run(func(t framework.TestContext) {
 				runTest(t, check.OK())
 			})
@@ -554,8 +568,9 @@ func TestWaypointAsEgressGateway(t *testing.T) {
 		})
 	}
 	framework.
-		NewTest(t).
+		NewFullTest(t).
 		Run(func(t framework.TestContext) {
+			skipIfGatewayAPIUnsupported(t)
 			egressNamespace, err := namespace.Claim(t, namespace.Config{
 				Prefix: "egress",
 				Inject: false,
@@ -894,7 +909,8 @@ spec:
 }
 
 func TestIngressToWaypoint(t *testing.T) {
-	framework.NewTest(t).Run(func(t framework.TestContext) {
+	framework.NewFullTest(t).Run(func(t framework.TestContext) {
+		skipIfGatewayAPIUnsupported(t)
 		// Apply a deny-all waypoint policy. This allows us to test the traffic traverses the waypoint
 		t.ConfigIstio().Eval(apps.Namespace.Name(), map[string]string{
 			"Waypoint": apps.ServiceAddressedWaypoint.Config().ServiceWaypointProxy,
@@ -949,9 +965,6 @@ spec:
 			}
 		})
 		t.NewSubTest("ingress-service").Run(func(t framework.TestContext) {
-			if t.Settings().AmbientMultiNetwork {
-				t.Skip("https://github.com/istio/istio/issues/54245")
-			}
 			t.ConfigIstio().Eval(apps.Namespace.Name(), map[string]string{
 				"Destination": apps.ServiceAddressedWaypoint.ServiceName(),
 			}, `apiVersion: networking.istio.io/v1alpha3
@@ -1006,9 +1019,6 @@ spec:
 			})
 		})
 		t.NewSubTest("ns level ingress-use-waypoint").Run(func(t framework.TestContext) {
-			if t.Settings().AmbientMultiNetwork {
-				t.Skip("https://github.com/istio/istio/issues/54245")
-			}
 			t.ConfigIstio().Eval(apps.Namespace.Name(), map[string]string{
 				"Destination": apps.ServiceAddressedWaypoint.ServiceName(),
 			}, `apiVersion: networking.istio.io/v1alpha3
@@ -1122,7 +1132,8 @@ spec:
 }
 
 func TestTCPRoute(t *testing.T) {
-	framework.NewTest(t).Run(func(t framework.TestContext) {
+	framework.NewFullTest(t).Run(func(t framework.TestContext) {
+		skipIfGatewayAPIUnsupported(t)
 		t.ConfigIstio().YAML(apps.Namespace.Name(), `apiVersion: gateway.networking.k8s.io/v1alpha2
 kind: TCPRoute
 metadata:
@@ -1183,7 +1194,8 @@ spec:
 }
 
 func TestTLSRoute(t *testing.T) {
-	framework.NewTest(t).Run(func(t framework.TestContext) {
+	framework.NewFullTest(t).Run(func(t framework.TestContext) {
+		skipIfGatewayAPIUnsupported(t)
 		t.ConfigIstio().YAML(apps.Namespace.Name(), `apiVersion: gateway.networking.k8s.io/v1alpha2
 kind: TLSRoute
 metadata:
@@ -1265,8 +1277,9 @@ func TestWaypointAsEgressGatewayForWildcardEntries(t *testing.T) {
 		})
 	}
 	framework.
-		NewTest(t).
+		NewFullTest(t).
 		Run(func(t framework.TestContext) {
+			skipIfGatewayAPIUnsupported(t)
 			if _, v6 := getSupportedIPFamilies(t); v6 {
 				t.Skip("TODO: skipping test as wildcard DNS doesn't support resolving to IPv6 address")
 			}
@@ -1453,8 +1466,9 @@ func setIngressUseWaypoint(t framework.TestContext, name string, patcher func(cl
 
 func TestWaypointDNSConnectStrategy(t *testing.T) {
 	framework.
-		NewTest(t).
+		NewFullTest(t).
 		Run(func(t framework.TestContext) {
+			skipIfGatewayAPIUnsupported(t)
 			egressNamespace, err := namespace.Claim(t, namespace.Config{
 				Prefix: "connect-strategy-egress",
 				Inject: false,

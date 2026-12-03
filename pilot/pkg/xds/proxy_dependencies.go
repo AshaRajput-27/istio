@@ -18,7 +18,6 @@ import (
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
 	v3 "istio.io/istio/pilot/pkg/xds/v3"
-	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/util/sets"
 )
@@ -55,6 +54,20 @@ func filterRelevantUpdates(proxy *model.Proxy, req *model.PushRequest) *model.Pu
 				continue
 			}
 		}
+		// A filtered key can still be needed to fix a stale Delta NDS entry of the proxy. It is requeued as DNSName,
+		// which only NDS pushes. For example:
+		//   - Renaming a ServiceEntry host from old.com to new.com publishes new.com, then old.com. If they land in
+		//     separate pushes, the first sends only new.com and by the second neither scope has old.com. old.com is
+		//     requeued and removed.
+		//   - On a gateway with PILOT_FILTER_GATEWAY_CLUSTER_CONFIG, a stale hostname that a VirtualService of the
+		//     gateway routes to is requeued and removed. Other stale hostnames are left to the next full push.
+		//   - Renaming h.com in namespace b, when a also has it, leaves b's address in h.com. h.com is requeued and
+		//     rebuilt with only a's address.
+		if key, ok := staleNameTableKey(proxy, config, req.Push); ok {
+			relevantUpdates.Insert(key)
+			changed = true
+			continue
+		}
 
 		// we have filtered out a config
 		changed = true
@@ -88,42 +101,60 @@ func proxyDependentOnConfig(proxy *model.Proxy, config model.ConfigKey, push *mo
 	if UnAffectedConfigKinds[proxy.Type].Contains(config.Kind) {
 		return false
 	}
-	// Ambient Address updates only matter to proxies subscribed to Workload Address resources;
-	// anything sidecars and gateways need from those changes is surfaced as ServiceEntry or
-	// Endpoints updates.
+	// Keep Address config keys only for AddressType subscribers. WorkloadType subscribers
+	// are selected in DefaultProxyNeedsPush via AddressesUpdated without retaining config keys.
+	// Other sidecar and gateway dependencies are surfaced as ServiceEntry or Endpoints updates.
 	if features.ScopedAddressPushes && config.Kind == kind.Address {
 		return proxy.GetWatchedResource(v3.AddressType) != nil
 	}
+	// Only NDS uses DNSName.
+	if config.Kind == kind.DNSName && proxy.GetWatchedResource(v3.NameTableType) == nil {
+		return false
+	}
 	// Detailed config dependencies check.
 	switch proxy.Type {
+	case model.Router:
+		if filteredForGateway(proxy, config, push) {
+			return false
+		}
+		// fallthrough to the standard sidecar proxy dependency check.
+		fallthrough
 	case model.SidecarProxy:
 		if proxy.SidecarScope.DependsOnConfig(config, push.Mesh.RootNamespace) {
 			return true
 		} else if proxy.PrevSidecarScope != nil && proxy.PrevSidecarScope.DependsOnConfig(config, push.Mesh.RootNamespace) {
 			return true
 		}
-	case model.Router:
-		if config.Kind == kind.ServiceEntry {
-			// If config is ServiceEntry, name of the config is service's FQDN
-			if features.FilterGatewayClusterConfig && !push.ServiceAttachedToGateway(config.Name, config.Namespace, proxy) {
-				return false
-			}
-
-			hostname := host.Name(config.Name)
-			// gateways have default sidecar scopes
-			if proxy.SidecarScope.GetService(hostname) == nil &&
-				proxy.PrevSidecarScope.GetService(hostname) == nil {
-				// skip the push when the service is not visible to the gateway,
-				// and the old service is not visible/existent
-				return false
-			}
-		}
-		return true
 	default:
 		// TODO We'll add the check for other proxy types later.
 		return true
 	}
 	return false
+}
+
+// filteredForGateway reports whether a gateway with filtered gateway clusters skips the config. Only services
+// referenced by the proxy's gateways are pushed, whatever their visibility. The ServiceEntry key names the FQDN.
+func filteredForGateway(proxy *model.Proxy, config model.ConfigKey, push *model.PushContext) bool {
+	return proxy.Type == model.Router && config.Kind == kind.ServiceEntry && features.FilterGatewayClusterConfig &&
+		!push.ServiceAttachedToGateway(config.Name, config.Namespace, proxy)
+}
+
+// staleNameTableKey returns the DNSName key for a ServiceEntry or DNSName key of a hostname the proxy has a Delta NDS
+// resource for.
+func staleNameTableKey(proxy *model.Proxy, config model.ConfigKey, push *model.PushContext) (model.ConfigKey, bool) {
+	if (config.Kind != kind.ServiceEntry && config.Kind != kind.DNSName) ||
+		!proxyNameTableHasHostname(proxy, config.Name) || filteredForGateway(proxy, config, push) {
+		return model.ConfigKey{}, false
+	}
+	return model.ConfigKey{Kind: kind.DNSName, Name: config.Name, Namespace: config.Namespace}, true
+}
+
+// proxyNameTableHasHostname reports whether the proxy has a Delta NDS resource for the hostname.
+func proxyNameTableHasHostname(proxy *model.Proxy, hostname string) bool {
+	proxy.RLock()
+	defer proxy.RUnlock()
+	wr := proxy.WatchedResources[v3.NameTableType]
+	return wr != nil && wr.ResourceNames.Contains(hostname)
 }
 
 // DefaultProxyNeedsPush check if a proxy needs push for this push event and returns a new PushRequest in the case
@@ -140,5 +171,6 @@ func DefaultProxyNeedsPush(proxy *model.Proxy, req *model.PushRequest) (*model.P
 	}
 
 	req = filterRelevantUpdates(proxy, req)
-	return req, len(req.ConfigsUpdated) > 0
+	workloadsUpdated := len(req.AddressesUpdated) > 0 && proxy.GetWatchedResource(v3.WorkloadType) != nil
+	return req, workloadsUpdated || len(req.ConfigsUpdated) > 0
 }

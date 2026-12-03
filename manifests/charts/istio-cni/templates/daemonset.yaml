@@ -30,6 +30,10 @@ metadata:
     app.kubernetes.io/name: {{ template "name" . }}
     {{- include "istio.labels" . | nindent 4 }}
     {{ with .Values.daemonSetLabels -}}{{ toYaml . | nindent 4}}{{ end }}
+  {{- with .Values.daemonSetAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 spec:
   selector:
     matchLabels:
@@ -56,11 +60,12 @@ spec:
         # Add AppArmor annotation
         # This is required to avoid conflicts with AppArmor profiles which block certain
         # privileged pod capabilities.
-        # Required for Kubernetes 1.29 which does not support setting appArmorProfile in the
-        # securityContext which is otherwise preferred.
+        # Only needed for Kubernetes 1.29 (and earlier) which does not support setting appArmorProfile in the
+        # securityContext, which is used by default.
         {{- if .Values.useAppArmorAnnotation }}
         container.apparmor.security.beta.kubernetes.io/install-cni: unconfined
         {{- end }}
+        checksum/cni-config: {{ include (print $.Template.BasePath "/configmap-cni.yaml") . | sha256sum }}
         # Custom annotations
         {{- if .Values.podAnnotations }}
 {{ toYaml .Values.podAnnotations | indent 8 }}
@@ -109,8 +114,8 @@ spec:
           securityContext:
             # This is required to avoid conflicts with AppArmor profiles which block certain
             # privileged pod capabilities.
-            # For Kubernetes >= 1.30 appArmorProfile should be used, for earlier versions this is set
-            # with container.apparmor.security.beta.kubernetes.io annotation
+            # For Kubernetes >= 1.30 appArmorProfile is used by default. For earlier versions this is set
+            # with the container.apparmor.security.beta.kubernetes.io annotation (useAppArmorAnnotation: true).
             {{- if not .Values.useAppArmorAnnotation }}
             appArmorProfile:
               type: Unconfined
@@ -185,11 +190,6 @@ spec:
               valueFrom:
                 resourceFieldRef:
                   resource: limits.memory
-                  divisor: "1"
-            - name: GOMAXPROCS
-              valueFrom:
-                resourceFieldRef:
-                  resource: limits.cpu
                   divisor: "1"
             - name: POD_NAME
               valueFrom:

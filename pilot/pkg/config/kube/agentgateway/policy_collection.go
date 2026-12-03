@@ -26,10 +26,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	"istio.io/istio/pilot/pkg/config/kube/gatewaycommon"
 	"istio.io/istio/pkg/config/schema/gvk"
 	"istio.io/istio/pkg/kube/krt"
 	"istio.io/istio/pkg/log"
-	"istio.io/istio/pkg/maps"
 	"istio.io/istio/pkg/ptr"
 	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/util/sets"
@@ -167,22 +167,25 @@ func translateBackendTLSPolicy(
 				Namespace: btls.Namespace,
 				Hostname:  serviceHostname,
 			}
-			// Handle named port sectionName
-			if sn := target.SectionName; sn != nil {
-				_, convErr := strconv.Atoi(string(*sn))
-				if convErr != nil {
-					// Named port — look up the actual port number
-					svc := ptr.Flatten(krt.FetchOne(krtctx, inputs.Services, krt.FilterObjectName(tgtNN)))
-					if svc != nil {
-						for _, p := range svc.Spec.Ports {
-							if p.Name == string(*sn) {
-								port := uint32(p.Port) //nolint:gosec
-								svcTarget.Port = &port
-								break
-							}
-						}
-					}
+			// For a Service, sectionName is a port name. A name that does not resolve must not attach;
+			// leaving Port unset would instead apply the policy to every port.
+			if sn := target.SectionName; sn != nil && *sn != "" {
+				svc := ptr.Flatten(krt.FetchOne(krtctx, inputs.Services, krt.FilterObjectName(tgtNN)))
+				var svcPorts []corev1.ServicePort
+				if svc != nil {
+					svcPorts = svc.Spec.Ports
 				}
+				p := slices.FindFunc(svcPorts, func(p corev1.ServicePort) bool {
+					return p.Name == string(*sn)
+				})
+				if p == nil {
+					conds[string(gatewayv1.PolicyConditionAccepted)].error = &ConfigError{
+						Reason:  string(gatewayv1.PolicyReasonTargetNotFound),
+						Message: fmt.Sprintf("targetRefs invalid: sectionName %q does not exist in Service %s", *sn, tgtNN),
+					}
+					continue
+				}
+				svcTarget.Port = ptr.Of(uint32(p.Port))
 			}
 			policyTarget = &api.PolicyTarget{
 				Kind: &api.PolicyTarget_Service{
@@ -244,6 +247,9 @@ func translateBackendTLSPolicy(
 		policyKey := btls.Namespace + "/" + btls.Name + backendTLSPolicySuffix
 		if svc := policyTarget.GetService(); svc != nil {
 			policyKey += ":" + svc.Namespace + "/" + svc.Hostname
+			if svc.Port != nil {
+				policyKey += ":" + strconv.FormatUint(uint64(*svc.Port), 10)
+			}
 		}
 
 		policy := &api.Policy{
@@ -284,7 +290,7 @@ func translateBackendTLSPolicy(
 			Name:  gatewayv1.ObjectName(gw.Name),
 		}
 		ancestorStatuses = append(ancestorStatuses, btlsSetAncestorStatus(
-			pr, btls.Generation, conds, gatewayv1.GatewayController(inputs.ControllerName),
+			pr, status, btls.Generation, conds, gatewayv1.GatewayController(inputs.ControllerName),
 		))
 	}
 	status.Ancestors = btlsMergeAncestors(inputs.ControllerName, status.Ancestors, ancestorStatuses)
@@ -339,12 +345,12 @@ func getBackendTLSCACert(
 		}
 		cm := ptr.Flatten(cfgmap)
 		caCert, ok := cm.Data["ca.crt"]
-		if !ok {
+		if !ok || caCert == "" {
 			conds[string(gatewayv1.BackendTLSPolicyConditionResolvedRefs)].error = &ConfigError{
 				Reason:  string(gatewayv1.BackendTLSPolicyReasonInvalidCACertificateRef),
-				Message: "ConfigMap missing ca.crt key",
+				Message: "ConfigMap missing ca.crt key or empty ca.crt key",
 			}
-			return nil, fmt.Errorf("ConfigMap %v missing ca.crt key", nn)
+			return nil, fmt.Errorf("ConfigMap %v missing or empty ca.crt key", nn)
 		}
 		if sb.Len() > 0 {
 			sb.WriteString("\n")
@@ -408,39 +414,31 @@ func btlsTargetEqual(a, b gatewayv1.LocalPolicyTargetReferenceWithSectionName) b
 }
 
 // btlsSetAncestorStatus builds a PolicyAncestorStatus for a given gateway.
+// Existing conditions are only updated when they change, so LastTransitionTime is stable and we do not
+// produce a new status (and status write) on every recompute.
 func btlsSetAncestorStatus(
 	pr gatewayv1.ParentReference,
+	status *gatewayv1.PolicyStatus,
 	generation int64,
 	conds map[string]*Condition,
 	controller gatewayv1.GatewayController,
 ) gatewayv1.PolicyAncestorStatus {
-	conditions := make([]metav1.Condition, 0, len(conds))
-	for _, k := range slices.Sort(maps.Keys(conds)) {
-		c := conds[k]
-		if c.error != nil {
-			conditions = append(conditions, metav1.Condition{
-				Type:               k,
-				Status:             metav1.ConditionFalse,
-				ObservedGeneration: generation,
-				LastTransitionTime: metav1.Now(),
-				Reason:             c.error.Reason,
-				Message:            c.error.Message,
-			})
-		} else {
-			conditions = append(conditions, metav1.Condition{
-				Type:               k,
-				Status:             metav1.ConditionTrue,
-				ObservedGeneration: generation,
-				LastTransitionTime: metav1.Now(),
-				Reason:             c.reason,
-				Message:            c.message,
-			})
-		}
+	var currentConds []metav1.Condition
+	if current := slices.FindFunc(status.Ancestors, func(ex gatewayv1.PolicyAncestorStatus) bool {
+		return ex.ControllerName == controller &&
+			ptr.Equal(ex.AncestorRef.Group, pr.Group) &&
+			ptr.Equal(ex.AncestorRef.Kind, pr.Kind) &&
+			ex.AncestorRef.Name == pr.Name &&
+			ptr.Equal(ex.AncestorRef.Namespace, pr.Namespace) &&
+			ptr.Equal(ex.AncestorRef.SectionName, pr.SectionName) &&
+			ptr.Equal(ex.AncestorRef.Port, pr.Port)
+	}); current != nil {
+		currentConds = current.Conditions
 	}
 	return gatewayv1.PolicyAncestorStatus{
 		AncestorRef:    pr,
 		ControllerName: controller,
-		Conditions:     conditions,
+		Conditions:     gatewaycommon.SetResourceConditions(generation, currentConds, toSharedConditions(conds)),
 	}
 }
 

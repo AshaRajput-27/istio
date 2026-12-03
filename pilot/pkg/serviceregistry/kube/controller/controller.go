@@ -98,7 +98,8 @@ var (
 	// currently missing pods. This helps distinguish transient errors from permanent ones
 	endpointsWithNoPods = monitoring.NewSum(
 		"pilot_k8s_endpoints_with_no_pods",
-		"Endpoints that does not have any corresponding pods.")
+		"Endpoints that does not have any corresponding pods.",
+	)
 
 	endpointsPendingPodUpdate = monitoring.NewGauge(
 		"pilot_k8s_endpoints_pending_pod",
@@ -142,9 +143,8 @@ type Options struct {
 	// MeshWatcher observes changes to the mesh config
 	MeshWatcher meshwatcher.WatcherCollection
 
-	// ConfigClusterMeshWatcher is the mesh watcher from the config (local) cluster.
-	// Used as a fallback when the per-cluster MeshWatcher cannot read the remote meshconfig.
-	ConfigClusterMeshWatcher meshwatcher.WatcherCollection
+	// MeshConfig is the cluster-owned restricted configuration, including remote fallback.
+	MeshConfig krt.Singleton[meshwatcher.RestrictedMeshConfig]
 
 	// Maximum QPS when communicating with kubernetes API
 	KubernetesAPIQPS float32
@@ -236,11 +236,14 @@ type Controller struct {
 
 	// initialSyncTimedout is set to true after performing an initial processing timed out.
 	initialSyncTimedout *atomic.Bool
-	meshWatcher         mesh.RestrictedConfigWatcher
+	meshConfig          krt.Singleton[meshwatcher.RestrictedMeshConfig]
 
 	podsClient kclient.Client[*v1.Pod]
+	// podsByNode indexes pods by spec.nodeName, used to refresh endpoint locality on node label changes.
+	podsByNode kclient.Index[string, *v1.Pod]
 
-	networksHandlerRegistration *mesh.WatcherHandlerRegistration
+	networksHandlerRegistration   *mesh.WatcherHandlerRegistration
+	meshConfigHandlerRegistration krt.HandlerRegistration
 }
 
 // NewController creates a new Kubernetes controller
@@ -264,7 +267,7 @@ func NewController(kubeClient kubelib.Client, options Options) *Controller {
 	c.namespaces = kclient.New[*v1.Namespace](kubeClient)
 
 	if c.opts.SystemNamespace != "" {
-		registerHandlers[*v1.Namespace](
+		registerHandlers(
 			c,
 			c.namespaces,
 			"Namespaces",
@@ -280,7 +283,7 @@ func NewController(kubeClient kubelib.Client, options Options) *Controller {
 
 	// Namespace annotation handler for traffic-distribution inheritance
 	// When namespace annotations change, reprocess all services in that namespace
-	registerHandlers[*v1.Namespace](
+	registerHandlers(
 		c,
 		c.namespaces,
 		"Namespaces-TrafficDistribution",
@@ -305,7 +308,7 @@ func NewController(kubeClient kubelib.Client, options Options) *Controller {
 
 	// This is for getting the node IPs of a selected set of nodes
 	c.nodes = kclient.NewFiltered[*v1.Node](kubeClient, kclient.Filter{ObjectTransform: kubelib.StripNodeUnusedFields})
-	registerHandlers[*v1.Node](c, c.nodes, "Nodes", c.onNodeEvent, nil)
+	registerHandlers(c, c.nodes, "Nodes", c.onNodeEvent, nil)
 
 	c.podsClient = kclient.NewFiltered[*v1.Pod](kubeClient, kclient.Filter{
 		ObjectFilter:    kubeClient.ObjectFilter(),
@@ -317,16 +320,33 @@ func NewController(kubeClient kubelib.Client, options Options) *Controller {
 			return c.endpoints.podArrived(key.Name, key.Namespace)
 		})
 	})
-	registerHandlers[*v1.Pod](c, c.podsClient, "Pods", c.pods.onEvent, nil)
+	c.podsByNode = kclient.CreateStringIndex(c.podsClient, "spec.nodeName", func(pod *v1.Pod) []string {
+		if pod.Spec.NodeName == "" {
+			return nil
+		}
+		return []string{pod.Spec.NodeName}
+	})
+	registerHandlers(c, c.podsClient, "Pods", c.pods.onEvent, nil)
 
 	c.exports = newServiceExportCache(c)
 	c.imports = newServiceImportCache(c)
 
-	if options.ConfigClusterMeshWatcher != nil {
-		c.meshWatcher = mesh.NewRestrictedConfigWatcher(options.MeshWatcher, options.ConfigClusterMeshWatcher)
-	} else {
-		c.meshWatcher = mesh.NewRestrictedConfigWatcher(options.MeshWatcher)
+	c.meshConfig = options.MeshConfig
+	if !options.ConfigCluster && options.XDSUpdater != nil {
+		c.meshConfigHandlerRegistration = c.meshConfig.AsCollection().RegisterBatch(func(events []krt.Event[meshwatcher.RestrictedMeshConfig]) {
+			for _, event := range events {
+				if event.Event != controllers.EventUpdate {
+					continue
+				}
+				c.opts.XDSUpdater.ConfigUpdate(&model.PushRequest{
+					Reason: model.NewReasonStats(model.GlobalUpdate),
+					Forced: true,
+				})
+				return
+			}
+		}, false)
 	}
+
 	if c.opts.MeshNetworksWatcher != nil {
 		c.networksHandlerRegistration = c.opts.MeshNetworksWatcher.AddNetworksHandler(func() {
 			c.reloadMeshNetworks()
@@ -404,7 +424,10 @@ func (c *Controller) Cleanup(removeShard bool) error {
 		c.opts.XDSUpdater.RemoveShard(model.ShardKeyFromRegistry(c))
 	}
 
-	// Unregister networks handler
+	// Unregister mesh configuration and networks handlers.
+	if c.meshConfigHandlerRegistration != nil {
+		c.meshConfigHandlerRegistration.UnregisterHandler()
+	}
 	if c.networksHandlerRegistration != nil {
 		c.opts.MeshNetworksWatcher.DeleteNetworksHandler(c.networksHandlerRegistration)
 	}
@@ -415,7 +438,7 @@ func (c *Controller) Cleanup(removeShard bool) error {
 	return nil
 }
 
-func (c *Controller) onServiceEvent(pre, curr *v1.Service, event model.Event) error {
+func (c *Controller) onServiceEvent(_, curr *v1.Service, event model.Event) error {
 	log.Debugf("Handle event %s for service %s in namespace %s", event, curr.Name, curr.Namespace)
 
 	// Get namespace annotations for traffic distribution inheritance
@@ -426,13 +449,13 @@ func (c *Controller) onServiceEvent(pre, curr *v1.Service, event model.Event) er
 	}
 
 	// Create the standard (cluster.local) service.
-	svcConv := kube.ConvertService(*curr, nsAnnotations, c.opts.DomainSuffix, c.Cluster(), c.meshWatcher.TrustDomain())
+	svcConv := kube.ConvertService(*curr, nsAnnotations, c.opts.DomainSuffix, c.Cluster(), ptr.OrEmpty(c.meshConfig.Get()).TrustDomain)
 
 	switch event {
 	case model.EventDelete:
 		c.deleteService(svcConv)
 	default:
-		c.addOrUpdateService(pre, curr, svcConv, event, false)
+		c.addOrUpdateService(curr, svcConv, event, false)
 	}
 
 	return nil
@@ -475,8 +498,8 @@ func (c *Controller) deleteService(svc *model.Service) {
 
 // recomputeServiceForPod is called when a pod changes and service endpoints need to be recomputed.
 // Most of Pod is immutable, so once it has been created we are ok to cache the internal representation.
-// However, a few fields (labels) are mutable. When these change, we call recomputeServiceForPod and rebuild the cache
-// for all service's the pod is a part of and push an update.
+// However, a few fields (labels) are mutable. When these change, we call recomputeServiceForPod and rebuild the
+// slices containing the pod for each selecting service, then push an update.
 func (c *Controller) recomputeServiceForPod(pod *v1.Pod) {
 	allServices := c.services.List(pod.Namespace, klabels.Everything())
 	cu := sets.New[model.ConfigKey]()
@@ -490,7 +513,8 @@ func (c *Controller) recomputeServiceForPod(pod *v1.Pod) {
 			return
 		}
 		shard := model.ShardKeyFromRegistry(c)
-		endpoints := c.buildEndpointsForService(conv, true)
+		c.endpoints.updateEndpointCacheForPod(conv, pod)
+		endpoints := c.buildEndpointsForService(conv, false)
 		if len(endpoints) > 0 {
 			c.opts.XDSUpdater.EDSCacheUpdate(shard, string(hostname), svc.Namespace, endpoints)
 		}
@@ -508,7 +532,7 @@ func (c *Controller) recomputeServiceForPod(pod *v1.Pod) {
 	}
 }
 
-func (c *Controller) addOrUpdateService(pre, curr *v1.Service, currConv *model.Service, event model.Event, updateEDSCache bool) {
+func (c *Controller) addOrUpdateService(curr *v1.Service, currConv *model.Service, event model.Event, updateEDSCache bool) {
 	networksChanged := false
 	// First, process nodePort gateway service, whose externalIPs specified
 	// and loadbalancer gateway service
@@ -549,7 +573,7 @@ func (c *Controller) addOrUpdateService(pre, curr *v1.Service, currConv *model.S
 	}
 
 	c.opts.XDSUpdater.SvcUpdate(shard, string(currConv.Hostname), ns, event)
-	if serviceUpdateNeedsPush(pre, curr, prevConv, currConv) {
+	if serviceUpdateNeedsPush(prevConv, currConv) {
 		log.Debugf("Service %s in namespace %s updated and needs push", currConv.Hostname, ns)
 		c.handlers.NotifyServiceHandlers(prevConv, currConv, event)
 	}
@@ -564,7 +588,17 @@ func (c *Controller) buildEndpointsForService(svc *model.Service, updateCache bo
 	return endpoints
 }
 
-func (c *Controller) onNodeEvent(_, node *v1.Node, event model.Event) error {
+func (c *Controller) onNodeEvent(old, node *v1.Node, event model.Event) error {
+	switch {
+	case event == model.EventUpdate && old != nil && nodeLocality(old) != nodeLocality(node):
+		c.onNodeLocalityChange(node.Name)
+	case event == model.EventAdd && c.queue.HasSynced():
+		// A node added after the initial sync may be a deleted node re-added with different labels, while pods
+		// scheduled on it survived and still carry the old locality. Pods on a brand new node are rare, so
+		// this is cheap; during the initial sync endpoints are built with the current node labels anyway.
+		c.onNodeLocalityChange(node.Name)
+	}
+
 	var updatedNeeded bool
 	if event == model.EventDelete {
 		updatedNeeded = true
@@ -602,6 +636,73 @@ func (c *Controller) onNodeEvent(_, node *v1.Node, event model.Event) error {
 		})
 	}
 	return nil
+}
+
+// onNodeLocalityChange refreshes everything derived from the locality of pods scheduled on the given node:
+// the endpoints of services backed by those pods, workload instances (used by ServiceEntry workloadSelector),
+// and the locality of the proxies themselves, which is only recomputed on connect or on a proxy update.
+func (c *Controller) onNodeLocalityChange(nodeName string) {
+	var affected []*v1.Pod
+	for _, pod := range c.podsByNode.Lookup(nodeName) {
+		// Pods with an explicit locality label do not depend on node locality.
+		if pm.GetLocalityLabel(pod.Labels) == "" {
+			affected = append(affected, pod)
+		}
+	}
+	if len(affected) == 0 {
+		return
+	}
+
+	c.recomputeEndpointsForPods(affected)
+
+	for _, pod := range affected {
+		// Only pods tracked by the pod cache have workload instances and may have connected proxies.
+		ip := c.pods.getIPByPod(config.NamespacedName(pod))
+		if ip == "" {
+			continue
+		}
+		// Refresh workload instances, e.g. for ServiceEntries selecting this pod via workloadSelector.
+		c.pods.notifyWorkloadHandlers(pod, model.EventUpdate, ip)
+		// Push the proxy so its locality is recomputed from the new node labels.
+		c.opts.XDSUpdater.ProxyUpdate(c.Cluster(), ip)
+	}
+}
+
+// recomputeEndpointsForPods rebuilds the cached endpoints of every EndpointSlice referencing one of the pods and
+// pushes the affected services. Slices are matched directly rather than through service selectors, so selectorless
+// services with manually managed slices are covered, and only the slices containing the pods are rebuilt.
+func (c *Controller) recomputeEndpointsForPods(pods []*v1.Pod) {
+	refs := newPodRefs(pods...)
+	updated := map[host.Name]*model.Service{}
+	// List slices in all namespaces, as a slice may reference a pod in another namespace.
+	for _, slice := range c.endpoints.slices.List(metav1.NamespaceAll, endpointSliceSelector) {
+		svcName := serviceNameForEndpointSlice(slice.Labels)
+		if svcName == "" || !endpointSliceContainsPods(slice, refs) {
+			continue
+		}
+		// Includes the clusterset.local service when MCS is enabled, which has its own endpoint cache entry.
+		for _, svc := range c.servicesForNamespacedName(types.NamespacedName{Namespace: slice.Namespace, Name: svcName}) {
+			c.endpoints.updateEndpointCacheForSlice(svc.Hostname, slice)
+			updated[svc.Hostname] = svc
+		}
+	}
+	if len(updated) == 0 {
+		return
+	}
+
+	shard := model.ShardKeyFromRegistry(c)
+	cu := sets.New[model.ConfigKey]()
+	for hostname, svc := range updated {
+		ns := svc.Attributes.Namespace
+		if endpoints := c.buildEndpointsForService(svc, false); len(endpoints) > 0 {
+			c.opts.XDSUpdater.EDSCacheUpdate(shard, string(hostname), ns, endpoints)
+		}
+		cu.Insert(model.ConfigKey{Kind: kind.Endpoints, Name: string(hostname), Namespace: ns})
+	}
+	c.opts.XDSUpdater.ConfigUpdate(&model.PushRequest{
+		ConfigsUpdated: cu,
+		Reason:         model.NewReasonStats(model.EndpointUpdate),
+	})
 }
 
 // FilterOutFunc func for filtering out objects during update callback
@@ -654,7 +755,8 @@ func registerHandlers[T controllers.ComparableObject](c *Controller,
 					return handler(ptr.Empty[T](), obj, model.EventDelete)
 				})
 			},
-		})
+		},
+	)
 }
 
 // HasSynced returns true after the initial state synchronization
@@ -674,7 +776,8 @@ func (c *Controller) shutdownInformerHandlers() {
 }
 
 func (c *Controller) informersSynced() bool {
-	return c.namespaces.HasSynced() &&
+	return c.meshConfig.AsCollection().HasSynced() &&
+		c.namespaces.HasSynced() &&
 		c.services.HasSynced() &&
 		c.endpoints.slices.HasSynced() &&
 		c.pods.pods.HasSynced() &&
@@ -761,6 +864,11 @@ func (c *Controller) getPodLocality(pod *v1.Pod) string {
 		return ""
 	}
 
+	return nodeLocality(node)
+}
+
+// nodeLocality returns the locality derived from the node's topology labels.
+func nodeLocality(node *v1.Node) string {
 	region := getLabelValue(node.ObjectMeta, NodeRegionLabelGA, NodeRegionLabel)
 	zone := getLabelValue(node.ObjectMeta, NodeZoneLabelGA, NodeZoneLabel)
 	subzone := getLabelValue(node.ObjectMeta, label.TopologySubzone.Name, "")
@@ -991,11 +1099,12 @@ func (c *Controller) workloadInstanceHandler(si *model.WorkloadInstance, event m
 
 	// this is from a workload entry. Store it in separate index so that
 	// the InstancesByPort can use these as well as the k8s pods.
+	var previous *model.WorkloadInstance
 	switch event {
 	case model.EventDelete:
-		c.workloadInstancesIndex.Delete(si)
+		previous = c.workloadInstancesIndex.Delete(si)
 	default: // add or update
-		c.workloadInstancesIndex.Insert(si)
+		previous = c.workloadInstancesIndex.Insert(si)
 	}
 
 	// find the workload entry's service by label selector
@@ -1013,6 +1122,13 @@ func (c *Controller) workloadInstanceHandler(si *model.WorkloadInstance, event m
 		return kube.ServiceHostname(e.Name, e.Namespace, c.opts.DomainSuffix)
 	})
 	c.endpoints.pushEDS(matchedHostnames, si.Namespace)
+
+	// we should trigger a proxy update if any service has selected this workload or
+	// if the labels have changed, as this may affect which services select this workload.
+	labelsChanged := previous != nil && !previous.Endpoint.Labels.Equals(si.Endpoint.Labels)
+	if c.opts.XDSUpdater != nil && (len(matchedServices) > 0 || labelsChanged) {
+		c.opts.XDSUpdater.ProxyUpdate(c.Cluster(), si.Endpoint.FirstAddressOrNil())
+	}
 }
 
 func (c *Controller) onSystemNamespaceEvent(_, ns *v1.Namespace, ev model.Event) error {
@@ -1228,7 +1344,7 @@ func (c *Controller) servicesForNamespacedName(name types.NamespacedName) []*mod
 	return nil
 }
 
-func serviceUpdateNeedsPush(prev, curr *v1.Service, preConv, currConv *model.Service) bool {
+func serviceUpdateNeedsPush(preConv, currConv *model.Service) bool {
 	// New Service - If it is not exported, no need to push.
 	if preConv == nil {
 		return !currConv.Attributes.ExportTo.Contains(visibility.None)
@@ -1238,18 +1354,5 @@ func serviceUpdateNeedsPush(prev, curr *v1.Service, preConv, currConv *model.Ser
 		currConv.Attributes.ExportTo.Contains(visibility.None) {
 		return false
 	}
-	// Check if there are any changes we care about by comparing `model.Service`s
-	if !preConv.Equals(currConv) {
-		return true
-	}
-	// Also check if target ports are changed since they are not included in `model.Service`
-	// `preConv.Equals(currConv)` already makes sure the length of ports is not changed
-	if prev != nil && curr != nil {
-		if !slices.EqualFunc(prev.Spec.Ports, curr.Spec.Ports, func(a, b v1.ServicePort) bool {
-			return a.TargetPort == b.TargetPort
-		}) {
-			return true
-		}
-	}
-	return false
+	return !preConv.Equals(currConv)
 }

@@ -15,6 +15,7 @@
 package server_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -30,7 +31,10 @@ import (
 	"istio.io/istio/pkg/config/protocol"
 	dnsProto "istio.io/istio/pkg/dns/proto"
 	dnsServer "istio.io/istio/pkg/dns/server"
+	"istio.io/istio/pkg/maps"
+	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/test"
+	"istio.io/istio/pkg/util/sets"
 )
 
 func TestNameTable(t *testing.T) {
@@ -952,6 +956,246 @@ func TestPodNameTableLocalRemoteAddresses(t *testing.T) {
 			}
 			if diff := cmp.Diff(entry.Ips, tt.expectedIPs); diff != "" {
 				t.Errorf("IPs mismatch (-got +want):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestNameTableGateway verifies that gateways, whose default SidecarScope has no egress
+// listeners, get the same name table as a sidecar with the default (egress: */*) scope.
+func TestNameTableGateway(t *testing.T) {
+	mesh := &meshconfig.MeshConfig{RootNamespace: "istio-system"}
+	pod1 := &model.Proxy{
+		IPAddresses: []string{"1.2.3.4"},
+		Metadata:    &model.NodeMetadata{},
+		Type:        model.SidecarProxy,
+		DNSDomain:   "testns.svc.cluster.local",
+	}
+	headlessService := &model.Service{
+		Hostname:       host.Name("headless-svc.testns.svc.cluster.local"),
+		DefaultAddress: constants.UnspecifiedIP,
+		Ports: model.PortList{&model.Port{
+			Name:     "http-port",
+			Port:     8080,
+			Protocol: protocol.HTTP,
+		}},
+		Resolution: model.Passthrough,
+		Attributes: model.ServiceAttributes{
+			Name:            "headless-svc",
+			Namespace:       "testns",
+			ServiceRegistry: provider.Kubernetes,
+		},
+	}
+	clusterIPService := &model.Service{
+		Hostname:       host.Name("clusterip-svc.testns.svc.cluster.local"),
+		DefaultAddress: "10.0.0.10",
+		Ports: model.PortList{&model.Port{
+			Name:     "http-port",
+			Port:     8080,
+			Protocol: protocol.HTTP,
+		}},
+		Resolution: model.ClientSideLB,
+		Attributes: model.ServiceAttributes{
+			Name:            "clusterip-svc",
+			Namespace:       "testns",
+			ServiceRegistry: provider.Kubernetes,
+		},
+	}
+
+	push := model.NewPushContext()
+	push.Mesh = mesh
+	push.AddPublicServices([]*model.Service{headlessService, clusterIPService})
+	push.AddServiceInstances(headlessService,
+		makeServiceInstances(pod1, headlessService, "pod1", "headless-svc", model.Healthy))
+
+	newProxy := func(typ model.NodeType) *model.Proxy {
+		p := &model.Proxy{
+			IPAddresses: []string{"9.9.9.9"},
+			Metadata:    &model.NodeMetadata{},
+			Type:        typ,
+			DNSDomain:   "testns.svc.cluster.local",
+		}
+		p.SetSidecarScope(push)
+		p.DiscoverIPMode()
+		return p
+	}
+	build := func(p *model.Proxy) *dnsProto.NameTable {
+		return dnsServer.BuildNameTable(dnsServer.Config{Node: p, Push: push, MulticlusterHeadlessEnabled: true})
+	}
+
+	sidecarTable := build(newProxy(model.SidecarProxy))
+	gatewayTable := build(newProxy(model.Router))
+
+	for _, h := range []string{"headless-svc.testns.svc.cluster.local", "clusterip-svc.testns.svc.cluster.local"} {
+		if _, ok := gatewayTable.Table[h]; !ok {
+			t.Errorf("gateway name table is missing %q (keys: %v)", h, nameTableKeys(gatewayTable))
+		}
+	}
+	if diff := cmp.Diff(gatewayTable, sidecarTable, protocmp.Transform()); diff != "" {
+		t.Errorf("gateway name table differs from sidecar name table (-gateway +sidecar):\n%s", diff)
+	}
+
+	if diff := cmp.Diff(build(withEmptyEgressListener(newProxy(model.Router))), sidecarTable, protocmp.Transform()); diff != "" {
+		t.Errorf("gateway (with empty egress listener) name table differs from sidecar name table (-gateway +sidecar):\n%s", diff)
+	}
+}
+
+// withEmptyEgressListener gives the proxy a copy of its sidecar scope with a single egress listener that
+// carries no services. Gateway scopes have this shape on releases before the gateway egress listener was
+// removed; the gateway name table must not depend on it.
+func withEmptyEgressListener(p *model.Proxy) *model.Proxy {
+	scope := *p.SidecarScope
+	scope.EgressListeners = []*model.IstioEgressListenerWrapper{{}}
+	p.SidecarScope = &scope
+	return p
+}
+
+// TestNameTableGatewayMultiAddressServiceEntry verifies that a ServiceEntry with multiple addresses
+// (one model.Service per address, all with the same hostname) resolves to every address for gateways,
+// as it does for sidecars.
+func TestNameTableGatewayMultiAddressServiceEntry(t *testing.T) {
+	mesh := &meshconfig.MeshConfig{RootNamespace: "istio-system"}
+	serviceWithVIP1 := &model.Service{
+		Hostname:       host.Name("mysql.foo.bar"),
+		DefaultAddress: "10.0.0.5",
+		Ports: model.PortList{&model.Port{
+			Name:     "tcp",
+			Port:     3306,
+			Protocol: protocol.TCP,
+		}},
+		Resolution: model.Passthrough,
+		Attributes: model.ServiceAttributes{
+			Name:            "mysql-svc",
+			Namespace:       "testns",
+			ServiceRegistry: provider.External,
+		},
+	}
+	serviceWithVIP2 := serviceWithVIP1.ShallowCopy()
+	serviceWithVIP2.DefaultAddress = "10.0.0.6"
+
+	push := model.NewPushContext()
+	push.Mesh = mesh
+	push.AddPublicServices([]*model.Service{serviceWithVIP1, serviceWithVIP2})
+
+	newProxy := func(typ model.NodeType) *model.Proxy {
+		p := &model.Proxy{
+			IPAddresses: []string{"9.9.9.9"},
+			Metadata:    &model.NodeMetadata{},
+			Type:        typ,
+			DNSDomain:   "testns.svc.cluster.local",
+		}
+		p.SetSidecarScope(push)
+		p.DiscoverIPMode()
+		return p
+	}
+	build := func(p *model.Proxy) *dnsProto.NameTable {
+		return dnsServer.BuildNameTable(dnsServer.Config{Node: p, Push: push})
+	}
+
+	expected := &dnsProto.NameTable{
+		Table: map[string]*dnsProto.NameTable_NameInfo{
+			serviceWithVIP1.Hostname.String(): {
+				Ips:      []string{serviceWithVIP1.DefaultAddress, serviceWithVIP2.DefaultAddress},
+				Registry: provider.External.String(),
+			},
+		},
+	}
+	sidecarTable := build(newProxy(model.SidecarProxy))
+	if diff := cmp.Diff(expected, sidecarTable, protocmp.Transform()); diff != "" {
+		t.Errorf("unexpected sidecar name table (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(build(newProxy(model.Router)), sidecarTable, protocmp.Transform()); diff != "" {
+		t.Errorf("gateway name table differs from sidecar name table (-gateway +sidecar):\n%s", diff)
+	}
+	if diff := cmp.Diff(build(withEmptyEgressListener(newProxy(model.Router))), sidecarTable, protocmp.Transform()); diff != "" {
+		t.Errorf("gateway (with empty egress listener) name table differs from sidecar name table (-gateway +sidecar):\n%s", diff)
+	}
+}
+
+// TestNameTablesByHostnameGateway verifies that the per-hostname (Delta NDS) name tables of a gateway hold the
+// same names as its SotW name table, one resource per hostname.
+func TestNameTablesByHostnameGateway(t *testing.T) {
+	newService := func(hostname, namespace, address string, registry provider.ID) *model.Service {
+		return &model.Service{
+			Hostname:       host.Name(hostname),
+			DefaultAddress: address,
+			Ports:          model.PortList{&model.Port{Name: "http-port", Port: 8080, Protocol: protocol.HTTP}},
+			Resolution:     model.ClientSideLB,
+			Attributes: model.ServiceAttributes{
+				Name:            strings.Split(hostname, ".")[0],
+				Namespace:       namespace,
+				ServiceRegistry: registry,
+			},
+		}
+	}
+	headless := newService("headless-svc.testns.svc.cluster.local", "testns", constants.UnspecifiedIP, provider.Kubernetes)
+	headless.Resolution = model.Passthrough
+	clusterIP := newService("clusterip-svc.testns.svc.cluster.local", "testns", "10.0.0.10", provider.Kubernetes)
+	// A ServiceEntry with multiple addresses has one service per address.
+	mysqlVIP1 := newService("mysql.foo.bar", "testns", "10.0.0.5", provider.External)
+	mysqlVIP2 := mysqlVIP1.ShallowCopy()
+	mysqlVIP2.DefaultAddress = "10.0.0.6"
+	// ServiceEntries for the same hostname in different namespaces.
+	sharedA := newService("shared.example.com", "ns-a", "192.0.2.1", provider.External)
+	sharedB := newService("shared.example.com", "ns-b", "192.0.2.2", provider.External)
+
+	push := model.NewPushContext()
+	push.Mesh = &meshconfig.MeshConfig{RootNamespace: "istio-system"}
+	push.AddPublicServices([]*model.Service{headless, clusterIP, mysqlVIP1, mysqlVIP2, sharedA, sharedB})
+	pod := &model.Proxy{IPAddresses: []string{"1.2.3.4"}, Metadata: &model.NodeMetadata{}, Type: model.SidecarProxy}
+	push.AddServiceInstances(headless, makeServiceInstances(pod, headless, "pod1", "headless-svc", model.Healthy))
+
+	newGateway := func() *model.Proxy {
+		p := &model.Proxy{
+			IPAddresses:     []string{"9.9.9.9"},
+			Metadata:        &model.NodeMetadata{Namespace: "testns"},
+			Type:            model.Router,
+			ConfigNamespace: "testns",
+			DNSDomain:       "testns.svc.cluster.local",
+		}
+		p.SetSidecarScope(push)
+		p.DiscoverIPMode()
+		return p
+	}
+	ignoreAliases := protocmp.IgnoreFields(&dnsProto.NameTable_NameInfo{}, "aliases")
+
+	for name, gateway := range map[string]*model.Proxy{
+		"default":               newGateway(),
+		"empty egress listener": withEmptyEgressListener(newGateway()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := dnsServer.Config{Node: gateway, Push: push, MulticlusterHeadlessEnabled: true}
+			tables := dnsServer.BuildNameTablesByHostname(cfg, nil)
+
+			wantHostnames := []string{
+				clusterIP.Hostname.String(), headless.Hostname.String(), mysqlVIP1.Hostname.String(), sharedA.Hostname.String(),
+			}
+			if diff := cmp.Diff(wantHostnames, slices.Sort(maps.Keys(tables))); diff != "" {
+				t.Fatalf("unexpected hostnames (-want +got):\n%s", diff)
+			}
+			merged := &dnsProto.NameTable{Table: map[string]*dnsProto.NameTable_NameInfo{}}
+			for _, table := range tables {
+				for name, info := range table.Table {
+					merged.Table[name] = info
+				}
+			}
+			if diff := cmp.Diff(dnsServer.BuildNameTable(cfg), merged, protocmp.Transform(), ignoreAliases); diff != "" {
+				t.Fatalf("per-hostname tables differ from the SotW table (-sotw +delta):\n%s", diff)
+			}
+			if _, f := tables[headless.Hostname.String()].Table["pod1.headless-svc.testns.svc.cluster.local"]; !f {
+				t.Fatalf("headless resource is missing its pod name: %v", nameTableKeys(tables[headless.Hostname.String()]))
+			}
+			wantAliases := []string{"clusterip-svc", "clusterip-svc.testns", "clusterip-svc.testns.svc"}
+			if diff := cmp.Diff(wantAliases, tables[clusterIP.Hostname.String()].Table[clusterIP.Hostname.String()].GetAliases()); diff != "" {
+				t.Fatalf("unexpected aliases (-want +got):\n%s", diff)
+			}
+
+			partial := dnsServer.BuildNameTablesByHostname(cfg, sets.New(sharedA.Hostname.String(), "missing.example.com"))
+			want := map[string]*dnsProto.NameTable{sharedA.Hostname.String(): {Table: map[string]*dnsProto.NameTable_NameInfo{
+				sharedA.Hostname.String(): {Ips: []string{"192.0.2.1", "192.0.2.2"}, Registry: provider.External.String()},
+			}}}
+			if diff := cmp.Diff(want, partial, protocmp.Transform()); diff != "" {
+				t.Fatalf("unexpected partial tables (-want +got):\n%s", diff)
 			}
 		})
 	}

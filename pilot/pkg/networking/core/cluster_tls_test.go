@@ -33,6 +33,7 @@ import (
 	networking "istio.io/api/networking/v1alpha3"
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
+	"istio.io/istio/pilot/pkg/model/credentials"
 	"istio.io/istio/pilot/pkg/networking/util"
 	authn_model "istio.io/istio/pilot/pkg/security/model"
 	"istio.io/istio/pilot/pkg/serviceregistry/provider"
@@ -394,7 +395,7 @@ func TestApplyUpstreamTLSSettingsHBONE(t *testing.T) {
 				inner := ""
 				if e.Name == internalUpstream {
 					us := xdstest.UnmarshalAny[internalupstream.InternalUpstreamTransport](t, e.GetTypedConfig())
-					inner = (us).TransportSocket.Name
+					inner = us.TransportSocket.Name
 				}
 				return transportSocket{Name: e.Name, Inner: inner}
 			}
@@ -460,12 +461,19 @@ func TestBuildUpstreamClusterTLSContext(t *testing.T) {
 	credentialName := "some-fake-credential"
 
 	testCases := []struct {
-		name   string
-		opts   *buildClusterOpts
-		tls    *networking.ClientTLSSettings
-		h2     bool
-		router bool
-		result expectedResult
+		name string
+		opts *buildClusterOpts
+		tls  *networking.ClientTLSSettings
+		// proxy optionally overrides the default sidecar/gateway proxy, e.g. to supply
+		// metadata-based client certs (ISTIO_META_TLS_CLIENT_CERT_CHAIN et al).
+		proxy *model.Proxy
+		// mergeViaBuildUpstreamTLSSettings routes tls through buildUpstreamTLSSettings first,
+		// mirroring the real production flow where DestinationRule settings are merged with
+		// any proxy metadata certs before the upstream TLS context is constructed.
+		mergeViaBuildUpstreamTLSSettings bool
+		h2                               bool
+		router                           bool
+		result                           expectedResult
 	}{
 		{
 			name: "tls mode disabled",
@@ -1297,6 +1305,95 @@ func TestBuildUpstreamClusterTLSContext(t *testing.T) {
 			},
 		},
 		{
+			// Same expectation as "tls mode MUTUAL, with node metadata sdsEnabled true, with crl" above,
+			// but the client cert/key/root come from proxy metadata (ISTIO_META_TLS_CLIENT_CERT_CHAIN et al)
+			// instead of the DestinationRule directly. CaCrl is still set on the DestinationRule and must
+			// survive the merge with metadata certs in buildUpstreamTLSSettings so CRL is honored here too.
+			name: "tls mode MUTUAL, with metadata certs, with crl",
+			opts: &buildClusterOpts{
+				mutable: newTestCluster(),
+			},
+			proxy: &model.Proxy{Metadata: &model.NodeMetadata{
+				TLSClientCertChain: clientCert,
+				TLSClientKey:       clientKey,
+				TLSClientRootCert:  rootCert,
+			}},
+			mergeViaBuildUpstreamTLSSettings: true,
+			tls: &networking.ClientTLSSettings{
+				Mode:            networking.ClientTLSSettings_MUTUAL,
+				CaCrl:           "path/to/crl",
+				SubjectAltNames: []string{"SAN"},
+				Sni:             "some-sni.com",
+			},
+			result: expectedResult{
+				tlsContext: &tls.UpstreamTlsContext{
+					CommonTlsContext: &tls.CommonTlsContext{
+						TlsParams: &tls.TlsParameters{
+							// if not specified, envoy use TLSv1_2 as default for client.
+							TlsMaximumProtocolVersion: tls.TlsParameters_TLSv1_3,
+							TlsMinimumProtocolVersion: tls.TlsParameters_TLSv1_2,
+						},
+						TlsCertificateSdsSecretConfigs: []*tls.SdsSecretConfig{
+							{
+								Name: fmt.Sprintf("file-cert:%s~%s", clientCert, clientKey),
+								SdsConfig: &core.ConfigSource{
+									ConfigSourceSpecifier: &core.ConfigSource_ApiConfigSource{
+										ApiConfigSource: &core.ApiConfigSource{
+											ApiType:                   core.ApiConfigSource_GRPC,
+											SetNodeOnFirstMessageOnly: true,
+											TransportApiVersion:       core.ApiVersion_V3,
+											GrpcServices: []*core.GrpcService{
+												{
+													TargetSpecifier: &core.GrpcService_EnvoyGrpc_{
+														EnvoyGrpc: &core.GrpcService_EnvoyGrpc{ClusterName: "sds-grpc"},
+													},
+												},
+											},
+										},
+									},
+									ResourceApiVersion: core.ApiVersion_V3,
+								},
+							},
+						},
+						ValidationContextType: &tls.CommonTlsContext_CombinedValidationContext{
+							CombinedValidationContext: &tls.CommonTlsContext_CombinedCertificateValidationContext{
+								DefaultValidationContext: &tls.CertificateValidationContext{
+									Crl: &core.DataSource{
+										Specifier: &core.DataSource_Filename{
+											Filename: "path/to/crl",
+										},
+									},
+									MatchSubjectAltNames: util.StringToExactMatch([]string{"SAN"}),
+								},
+								ValidationContextSdsSecretConfig: &tls.SdsSecretConfig{
+									Name: fmt.Sprintf("file-root:%s", rootCert),
+									SdsConfig: &core.ConfigSource{
+										ConfigSourceSpecifier: &core.ConfigSource_ApiConfigSource{
+											ApiConfigSource: &core.ApiConfigSource{
+												ApiType:                   core.ApiConfigSource_GRPC,
+												SetNodeOnFirstMessageOnly: true,
+												TransportApiVersion:       core.ApiVersion_V3,
+												GrpcServices: []*core.GrpcService{
+													{
+														TargetSpecifier: &core.GrpcService_EnvoyGrpc_{
+															EnvoyGrpc: &core.GrpcService_EnvoyGrpc{ClusterName: "sds-grpc"},
+														},
+													},
+												},
+											},
+										},
+										ResourceApiVersion: core.ApiVersion_V3,
+									},
+								},
+							},
+						},
+					},
+					Sni: "some-sni.com",
+				},
+				err: nil,
+			},
+		},
+		{
 			name: "tls mode SIMPLE, with CredentialName specified",
 			opts: &buildClusterOpts{
 				mutable: newTestCluster(),
@@ -1480,6 +1577,84 @@ func TestBuildUpstreamClusterTLSContext(t *testing.T) {
 			result: expectedResult{
 				nil,
 				nil,
+			},
+		},
+		{
+			// BackendTLSPolicy sets invalid:// when its CA ref does not resolve. On a sidecar
+			// without a workload selector this must still build a validation context (pointing at
+			// the unservable invalid:// SDS resource) so the connection fails closed, rather than
+			// being short-circuited to no transport socket, which would send traffic in plaintext.
+			name: "tls mode SIMPLE, invalid:// on sidecar without selector fails closed",
+			opts: &buildClusterOpts{
+				mutable: newTestCluster(),
+			},
+			tls: &networking.ClientTLSSettings{
+				Mode:            networking.ClientTLSSettings_SIMPLE,
+				CredentialName:  credentials.InvalidSecretTypeURI,
+				SubjectAltNames: []string{"SAN"},
+				Sni:             "some-sni.com",
+			},
+			result: expectedResult{
+				tlsContext: &tls.UpstreamTlsContext{
+					CommonTlsContext: &tls.CommonTlsContext{
+						TlsParams: &tls.TlsParameters{
+							TlsMaximumProtocolVersion: tls.TlsParameters_TLSv1_3,
+							TlsMinimumProtocolVersion: tls.TlsParameters_TLSv1_2,
+						},
+						ValidationContextType: &tls.CommonTlsContext_CombinedValidationContext{
+							CombinedValidationContext: &tls.CommonTlsContext_CombinedCertificateValidationContext{
+								DefaultValidationContext: &tls.CertificateValidationContext{
+									MatchSubjectAltNames: util.StringToExactMatch([]string{"SAN"}),
+								},
+								ValidationContextSdsSecretConfig: &tls.SdsSecretConfig{
+									// ToResourceName("invalid://"+"-cacert") == "invalid://"
+									Name:      credentials.InvalidSecretTypeURI,
+									SdsConfig: authn_model.SDSAdsConfig,
+								},
+							},
+						},
+					},
+					Sni: "some-sni.com",
+				},
+				err: nil,
+			},
+		},
+		{
+			// Reference behavior: a gateway already fails closed for invalid://. Pin it so the
+			// sidecar fix cannot diverge and so a future refactor cannot regress the gateway path.
+			name: "tls mode SIMPLE, invalid:// on gateway fails closed",
+			opts: &buildClusterOpts{
+				mutable: newTestCluster(),
+			},
+			tls: &networking.ClientTLSSettings{
+				Mode:            networking.ClientTLSSettings_SIMPLE,
+				CredentialName:  credentials.InvalidSecretTypeURI,
+				SubjectAltNames: []string{"SAN"},
+				Sni:             "some-sni.com",
+			},
+			router: true,
+			result: expectedResult{
+				tlsContext: &tls.UpstreamTlsContext{
+					CommonTlsContext: &tls.CommonTlsContext{
+						TlsParams: &tls.TlsParameters{
+							TlsMaximumProtocolVersion: tls.TlsParameters_TLSv1_3,
+							TlsMinimumProtocolVersion: tls.TlsParameters_TLSv1_2,
+						},
+						ValidationContextType: &tls.CommonTlsContext_CombinedValidationContext{
+							CombinedValidationContext: &tls.CommonTlsContext_CombinedCertificateValidationContext{
+								DefaultValidationContext: &tls.CertificateValidationContext{
+									MatchSubjectAltNames: util.StringToExactMatch([]string{"SAN"}),
+								},
+								ValidationContextSdsSecretConfig: &tls.SdsSecretConfig{
+									Name:      credentials.InvalidSecretTypeURI,
+									SdsConfig: authn_model.SDSAdsConfig,
+								},
+							},
+						},
+					},
+					Sni: "some-sni.com",
+				},
+				err: nil,
 			},
 		},
 		{
@@ -1737,17 +1912,23 @@ func TestBuildUpstreamClusterTLSContext(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			var proxy *model.Proxy
-			if tc.router {
-				proxy = newGatewayProxy()
-			} else {
-				proxy = newSidecarProxy()
+			proxy := tc.proxy
+			if proxy == nil {
+				if tc.router {
+					proxy = newGatewayProxy()
+				} else {
+					proxy = newSidecarProxy()
+				}
 			}
-			cb := NewClusterBuilder(proxy, nil, model.DisabledCache{})
+			cb := NewClusterBuilder(proxy, &model.PushRequest{Push: &model.PushContext{Mesh: &meshconfig.MeshConfig{}}}, model.DisabledCache{})
 			if tc.h2 {
 				setH2Options(tc.opts.mutable)
 			}
-			ret, err := cb.buildUpstreamClusterTLSContext(tc.opts, tc.tls)
+			tlsToUse := tc.tls
+			if tc.mergeViaBuildUpstreamTLSSettings {
+				tlsToUse, _ = cb.buildUpstreamTLSSettings(tc.tls, tc.tls.SubjectAltNames, tc.tls.Sni, false, false, model.MTLSUnknown)
+			}
+			ret, err := cb.buildUpstreamClusterTLSContext(tc.opts, tlsToUse)
 			if err != nil && tc.result.err == nil || err == nil && tc.result.err != nil {
 				t.Errorf("expecting:\n err=%v but got err=%v", tc.result.err, err)
 			} else if diff := cmp.Diff(tc.result.tlsContext, ret, protocmp.Transform()); diff != "" {
@@ -1763,6 +1944,63 @@ func TestBuildUpstreamClusterTLSContext(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSimpleCaCertCredentialName(t *testing.T) {
+	cb := &ClusterBuilder{proxyType: model.SidecarProxy}
+	settings := &networking.ClientTLSSettings{
+		Mode:                 networking.ClientTLSSettings_SIMPLE,
+		CaCertificates:       "/etc/certs/ca.pem",
+		CaCertCredentialName: "configmap://backend/backend-ca",
+		CaCrl:                "/etc/certs/backend.crl",
+	}
+
+	context, err := cb.buildUpstreamClusterTLSContext(&buildClusterOpts{mutable: newTestCluster()}, settings)
+	assert.NoError(t, err)
+	assert.Equal(t,
+		context.GetCommonTlsContext().GetCombinedValidationContext().GetValidationContextSdsSecretConfig().GetName(),
+		"file-root:/etc/certs/ca.pem",
+	)
+
+	context, err = cb.buildUpstreamClusterTLSContext(&buildClusterOpts{
+		mutable:          newTestCluster(),
+		isDrWithSelector: true,
+	}, settings)
+	assert.NoError(t, err)
+	assert.Equal(t,
+		context.GetCommonTlsContext().GetCombinedValidationContext().GetValidationContextSdsSecretConfig().GetName(),
+		"configmap://backend/backend-ca",
+	)
+	assert.Equal(t,
+		context.GetCommonTlsContext().GetCombinedValidationContext().GetDefaultValidationContext().GetCrl().GetFilename(),
+		"/etc/certs/backend.crl",
+	)
+}
+
+func TestMutualCaCertCredentialNameWithFileIdentity(t *testing.T) {
+	cb := &ClusterBuilder{proxyType: model.SidecarProxy}
+	settings := &networking.ClientTLSSettings{
+		Mode:                 networking.ClientTLSSettings_MUTUAL,
+		ClientCertificate:    "/etc/certs/client.pem",
+		PrivateKey:           "/etc/certs/client-key.pem",
+		CaCertCredentialName: "configmap://backend/backend-ca",
+		CaCrl:                "/etc/certs/backend.crl",
+	}
+
+	context, err := cb.buildUpstreamClusterTLSContext(&buildClusterOpts{
+		mutable:          newTestCluster(),
+		isDrWithSelector: true,
+	}, settings)
+	assert.NoError(t, err)
+	assert.Equal(t, len(context.GetCommonTlsContext().GetTlsCertificateSdsSecretConfigs()), 1)
+	assert.Equal(t,
+		context.GetCommonTlsContext().GetCombinedValidationContext().GetValidationContextSdsSecretConfig().GetName(),
+		"configmap://backend/backend-ca",
+	)
+	assert.Equal(t,
+		context.GetCommonTlsContext().GetCombinedValidationContext().GetDefaultValidationContext().GetCrl().GetFilename(),
+		"/etc/certs/backend.crl",
+	)
 }
 
 func TestBuildAutoMtlsSettings(t *testing.T) {
@@ -1904,6 +2142,33 @@ func TestBuildAutoMtlsSettings(t *testing.T) {
 			autoDetected,
 		},
 		{
+			"Metadata cert path with MUTUAL mode should preserve CaCrl from DestinationRule",
+			&networking.ClientTLSSettings{
+				Mode:            networking.ClientTLSSettings_MUTUAL,
+				SubjectAltNames: []string{"custom.foo.com"},
+				Sni:             "custom.foo.com",
+				CaCrl:           "/etc/certs/backend.crl",
+			},
+			[]string{"custom.foo.com"},
+			"custom.foo.com",
+			&model.Proxy{Metadata: &model.NodeMetadata{
+				TLSClientCertChain: "/custom/chain.pem",
+				TLSClientKey:       "/custom/key.pem",
+				TLSClientRootCert:  "/custom/root.pem",
+			}},
+			false, false, model.MTLSUnknown,
+			&networking.ClientTLSSettings{
+				Mode:              networking.ClientTLSSettings_MUTUAL,
+				PrivateKey:        "/custom/key.pem",
+				ClientCertificate: "/custom/chain.pem",
+				CaCertificates:    "/custom/root.pem",
+				SubjectAltNames:   []string{"custom.foo.com"},
+				Sni:               "custom.foo.com",
+				CaCrl:             "/etc/certs/backend.crl",
+			},
+			userSupplied,
+		},
+		{
 			"Simple TLS",
 			&networking.ClientTLSSettings{
 				Mode:              networking.ClientTLSSettings_SIMPLE,
@@ -1955,7 +2220,7 @@ func TestBuildAutoMtlsSettings(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cb := NewClusterBuilder(tt.proxy, nil, nil)
+			cb := NewClusterBuilder(tt.proxy, &model.PushRequest{Push: &model.PushContext{Mesh: &meshconfig.MeshConfig{}}}, nil)
 			gotTLS, gotCtxType := cb.buildUpstreamTLSSettings(tt.tls, tt.sans, tt.sni, tt.autoMTLSEnabled, tt.meshExternal, tt.serviceMTLSMode)
 			if !reflect.DeepEqual(gotTLS, tt.want) {
 				t.Errorf("cluster TLS does not match expected result want %#v, got %#v", tt.want, gotTLS)

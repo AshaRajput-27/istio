@@ -15,8 +15,6 @@
 package core
 
 import (
-	"net"
-	"strconv"
 	"time"
 
 	mysql "github.com/envoyproxy/go-control-plane/contrib/envoy/extensions/filters/network/mysql_proxy/v3"
@@ -52,7 +50,6 @@ import (
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/protocol"
-	"istio.io/istio/pkg/log"
 	"istio.io/istio/pkg/wellknown"
 )
 
@@ -122,28 +119,8 @@ func buildAllowAnyDynamicDNSDNSCacheConfig(meta *model.NodeMetadata) *dfp.DnsCac
 	if meta == nil || !bool(meta.DNSCapture) {
 		return cfg
 	}
-	addr := meta.DNSProxyAddr
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		log.Warnf("failed to parse DNSProxyAddr %q, falling back to 127.0.0.1:15053: %v", addr, err)
-		host, portStr = "127.0.0.1", "15053"
-	}
-	if host == "localhost" {
-		host = "127.0.0.1"
-	}
-	port, err := strconv.ParseUint(portStr, 10, 32)
-	if err != nil {
-		port = 15053
-	}
 	caresConfig, err := anypb.New(&cares.CaresDnsResolverConfig{
-		Resolvers: []*core.Address{{
-			Address: &core.Address_SocketAddress{
-				SocketAddress: &core.SocketAddress{
-					Address:       host,
-					PortSpecifier: &core.SocketAddress_PortValue{PortValue: uint32(port)},
-				},
-			},
-		}},
+		Resolvers: []*core.Address{util.GetDNSProxyAddress(meta.InstanceIPs, meta.DNSProxyAddr)},
 	})
 	if err == nil {
 		cfg.TypedDnsResolverConfig = &core.TypedExtensionConfig{
@@ -193,28 +170,46 @@ func (lb *ListenerBuilder) buildOutboundNetworkFiltersWithSingleDestination(
 	tcpFilter := setAccessLogAndBuildTCPFilter(lb.push, lb.node, tcpProxy, class, nil)
 	networkFilterStack := buildNetworkFiltersStack(port.Protocol, tcpFilter, statPrefix, clusterName)
 
+	// Outbound listeners use the connection peer, not the filter state used by HBONE internal listeners.
 	// Only pass service for DYNAMIC_DNS wildcard services that need SNI DFP filtering
 	if service != nil && service.Hostname.IsWildCarded() && service.Resolution == model.DynamicDNS {
-		return lb.buildCompleteNetworkFilters(class, port.Port, networkFilterStack, includeMx, service)
+		return lb.buildCompleteNetworkFilters(class, port.Port, networkFilterStack, includeMx, service, false)
 	}
-	return lb.buildCompleteNetworkFilters(class, port.Port, networkFilterStack, includeMx, nil)
+	return lb.buildCompleteNetworkFilters(class, port.Port, networkFilterStack, includeMx, nil, false)
 }
 
+// buildCompleteNetworkFilters assembles network filters. For service-scoped authorization,
+// useFilterState selects the peer address source: filter state for HBONE internal listeners,
+// or the downstream connection for regular listeners.
 func (lb *ListenerBuilder) buildCompleteNetworkFilters(
 	class istionetworking.ListenerClass,
 	port int,
 	networkFilterStack []*listener.Filter,
 	includeMx bool,
 	policySvc *model.Service,
+	useFilterState bool,
 ) []*listener.Filter {
 	authzCustomBuilder := lb.authzCustomBuilder
 	authzBuilder := lb.authzBuilder
 	if policySvc != nil {
-		useFilterState := lb.node.Type == model.Waypoint
+		// Service-scoped policy needs its own builders; the cached listener-wide ones
+		// do not know which address source this listener uses.
 		authzBuilder = authz.NewBuilderForService(authz.Local, lb.push, lb.node, useFilterState, policySvc)
 		authzCustomBuilder = authz.NewBuilderForService(authz.Custom, lb.push, lb.node, useFilterState, policySvc)
 	}
+	return lb.buildCompleteNetworkFiltersWithAuthz(class, port, networkFilterStack, includeMx, policySvc, authzBuilder, authzCustomBuilder)
+}
 
+// buildCompleteNetworkFiltersWithAuthz is buildCompleteNetworkFilters with explicit authz builders.
+// Nil builders produce no authz filters.
+func (lb *ListenerBuilder) buildCompleteNetworkFiltersWithAuthz(
+	class istionetworking.ListenerClass,
+	port int,
+	networkFilterStack []*listener.Filter,
+	includeMx bool,
+	policySvc *model.Service,
+	authzBuilder, authzCustomBuilder *authz.Builder,
+) []*listener.Filter {
 	var filters []*listener.Filter
 	trafficExtensions := lb.push.TrafficExtensionsByListenerInfo(
 		lb.node, model.ListenerInfo{Port: port, Class: class}.WithService(policySvc),
@@ -277,7 +272,7 @@ func (lb *ListenerBuilder) buildOutboundNetworkFiltersWithWeightedClusters(route
 	}
 
 	for _, route := range routes {
-		service := lb.push.ServiceForHostname(lb.node, host.Name(route.Destination.Host))
+		service := lb.node.SidecarScope.GetService(host.Name(route.Destination.Host))
 		if route.Weight > 0 {
 			clusterName := istioroute.GetDestinationCluster(route.Destination, service, port.Port)
 			clusterSpecifier.WeightedClusters.Clusters = append(clusterSpecifier.WeightedClusters.Clusters, &tcp.TcpProxy_WeightedCluster_ClusterWeight{
@@ -299,7 +294,8 @@ func (lb *ListenerBuilder) buildOutboundNetworkFiltersWithWeightedClusters(route
 	tcpFilter := setAccessLogAndBuildTCPFilter(lb.push, lb.node, tcpProxy, class, nil)
 	networkFilterStack := buildNetworkFiltersStack(port.Protocol, tcpFilter, statPrefix, clusterName)
 
-	return lb.buildCompleteNetworkFilters(class, port.Port, networkFilterStack, includeMx, nil)
+	// This outbound listener uses the connection peer, not HBONE internal-listener filter state.
+	return lb.buildCompleteNetworkFilters(class, port.Port, networkFilterStack, includeMx, nil, false)
 }
 
 func maybeSetHashPolicy(destinationRule *networking.DestinationRule, tcpProxy *tcp.TcpProxy, subsetName string) {
@@ -367,7 +363,7 @@ func (lb *ListenerBuilder) buildOutboundNetworkFilters(
 	port *model.Port, configMeta config.Meta, includeMx bool,
 ) []*listener.Filter {
 	push, node := lb.push, lb.node
-	service := push.ServiceForHostname(node, host.Name(routes[0].Destination.Host))
+	service := node.SidecarScope.GetService(host.Name(routes[0].Destination.Host))
 	var destinationRule *networking.DestinationRule
 	if service != nil {
 		destinationRule = CastDestinationRule(node.SidecarScope.DestinationRule(model.TrafficDirectionOutbound, node, service.Hostname).GetRule())

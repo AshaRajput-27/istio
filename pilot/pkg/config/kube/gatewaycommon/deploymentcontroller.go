@@ -15,10 +15,10 @@
 package gatewaycommon
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"strconv"
 	"strings"
 
@@ -26,6 +26,7 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	klabels "k8s.io/apimachinery/pkg/labels"
@@ -98,7 +99,7 @@ type DeploymentController struct {
 	listenerSets        kclient.Informer[*gateway.ListenerSet]
 	listenerSetByParent kclient.Index[types.NamespacedName, *gateway.ListenerSet]
 
-	clients         map[schema.GroupVersionResource]getter
+	clients         map[schema.GroupVersionResource]Getter
 	injectConfig    func() inject.WebhookConfig
 	deployments     kclient.Client[*appsv1.Deployment]
 	services        kclient.Client[*corev1.Service]
@@ -133,7 +134,7 @@ func NewDeploymentController(
 	dc := &DeploymentController{
 		client:    client,
 		clusterID: clusterID,
-		clients:   map[schema.GroupVersionResource]getter{},
+		clients:   map[schema.GroupVersionResource]Getter{},
 		env:       env,
 		patcher: func(gvr schema.GroupVersionResource, name string, namespace string, data []byte, subresources ...string) error {
 			c := client.Dynamic().Resource(gvr).Namespace(namespace)
@@ -385,7 +386,7 @@ func (d *DeploymentController) configureIstioGateway(log *istiolog.Scope, gw gat
 	if d.namespaces != nil {
 		ns = d.namespaces.Get(gw.Namespace, "")
 	}
-	proxyUID, proxyGID := inject.GetProxyIDs(ns)
+	proxyUID, proxyGID := inject.GetProxyIDs(ns, nil, nil)
 
 	defaultName := GetDefaultName(gw.Name, &gw.Spec, gi.DisableNameSuffix)
 
@@ -740,7 +741,7 @@ func applyOverlay(object string, overlaysList []map[string]string) (string, erro
 		a.CreationTimestamp == b.CreationTimestamp &&
 		a.DeletionTimestamp == b.DeletionTimestamp &&
 		a.DeletionGracePeriodSeconds == b.DeletionGracePeriodSeconds &&
-		reflect.DeepEqual(a.OwnerReferences, b.OwnerReferences) &&
+		apiequality.Semantic.DeepEqual(a.OwnerReferences, b.OwnerReferences) &&
 		slices.Equal(a.Finalizers, b.Finalizers)) {
 		return "", fmt.Errorf("illegal metadata change")
 	}
@@ -912,7 +913,16 @@ func extractServicePorts(gw gateway.Gateway, listenerSets []gateway.Listener) []
 		AppProtocol: &tcp,
 	})
 	portNums := sets.New[int32]()
-	allListeners := append(slices.Clone(gw.Spec.Listeners), listenerSets...)
+	usedNames := sets.New("status-port")
+	// Listener set order is not stable; sort so a port's name doesn't flip between reconciles.
+	sortedSets := slices.SortFunc(slices.Clone(listenerSets), func(a, b gateway.Listener) int {
+		return cmp.Or(
+			strings.Compare(string(a.Name), string(b.Name)),
+			cmp.Compare(a.Port, b.Port),
+			strings.Compare(string(a.Protocol), string(b.Protocol)),
+		)
+	})
+	allListeners := append(slices.Clone(gw.Spec.Listeners), sortedSets...)
 	for i, l := range allListeners {
 		if portNums.Contains(l.Port) {
 			continue
@@ -923,6 +933,7 @@ func extractServicePorts(gw gateway.Gateway, listenerSets []gateway.Listener) []
 			// Should not happen since name is required, but in case an invalid resource gets in...
 			name = fmt.Sprintf("%s-%d", strings.ToLower(string(l.Protocol)), i)
 		}
+		name = uniquePortName(name, l.Port, usedNames)
 		appProtocol := strings.ToLower(string(l.Protocol))
 		svcPorts = append(svcPorts, corev1.ServicePort{
 			Name:        name,
@@ -932,7 +943,7 @@ func extractServicePorts(gw gateway.Gateway, listenerSets []gateway.Listener) []
 		})
 		if features.EnableQUICListeners && protocol.Parse(appProtocol) == protocol.HTTPS {
 			svcPorts = append(svcPorts, corev1.ServicePort{
-				Name:        name + "-quic",
+				Name:        uniquePortName(name+"-quic", l.Port, usedNames),
 				Port:        l.Port,
 				Protocol:    corev1.ProtocolUDP,
 				AppProtocol: &appProtocol,
@@ -940,6 +951,27 @@ func extractServicePorts(gw gateway.Gateway, listenerSets []gateway.Listener) []
 		}
 	}
 	return svcPorts
+}
+
+// uniquePortName returns name truncated to the 63-character Service port name limit, disambiguated
+// against already-used names. Distinct listener names can sanitize to the same port name (periods
+// map to dashes, and names may differ only past character 63); duplicate port names invalidate the
+// whole Service, blocking every unpublished port. The listener port number is the disambiguator
+// since each port appears once per Service.
+func uniquePortName(name string, port int32, used sets.Set[string]) string {
+	if len(name) > 63 {
+		name = name[:63]
+	}
+	candidate := name
+	for suffix := fmt.Sprintf("-%d", port); used.Contains(candidate); suffix += "x" {
+		trimmed := name
+		if len(trimmed)+len(suffix) > 63 {
+			trimmed = trimmed[:63-len(suffix)]
+		}
+		candidate = trimmed + suffix
+	}
+	used.Insert(candidate)
+	return candidate
 }
 
 // ListenerName allows periods and 253 chars.
@@ -957,11 +989,11 @@ func sanitizeListenerNameForPort(s string) string {
 type UntypedWrapper[T controllers.ComparableObject] struct {
 	reader kclient.Reader[T]
 }
-type getter interface {
+type Getter interface {
 	Get(name, namespace string) controllers.Object
 }
 
-func NewUntypedWrapper[T controllers.ComparableObject](c kclient.Client[T]) getter {
+func NewUntypedWrapper[T controllers.ComparableObject](c kclient.Client[T]) Getter {
 	return UntypedWrapper[T]{c}
 }
 
@@ -974,7 +1006,7 @@ func (u UntypedWrapper[T]) Get(name, namespace string) controllers.Object {
 	return res
 }
 
-var _ getter = UntypedWrapper[*corev1.Service]{}
+var _ Getter = UntypedWrapper[*corev1.Service]{}
 
 // strategicMergePatchYAML is a small fork of strategicpatch.StrategicMergePatch to allow YAML patches
 // This avoids expensive conversion from YAML to JSON

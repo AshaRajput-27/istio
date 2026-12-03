@@ -166,7 +166,7 @@ func NewAgwController(
 		cluster:        options.ClusterID,
 		revision:       options.Revision,
 		istioNamespace: options.SystemNamespace,
-		status:         &status.StatusCollections{},
+		status:         status.NewStatusCollections(tw, stop),
 		tagWatcher:     krt.NewRecomputeProtected(tw, false, opts.WithName("tagWatcher")...),
 		waitForCRD:     waitForCRD,
 		gatewayContext: krt.NewRecomputeProtected(atomic.NewPointer[gatewaycommon.GatewayContext](nil), false, opts.WithName("gatewayContext")...),
@@ -262,7 +262,7 @@ func (c *Controller) buildResourceCollections(opts krt.OptionsBuilder) {
 	}, opts.WithName("AgentgatewayGatewayClasses")...)
 
 	gatewayClassStatus, gatewayClasses := gatewaycommon.GatewayClassesCollection(agwGatewayClasses, opts)
-	status.RegisterStatus(c.status, gatewayClassStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+	status.RegisterStatus(c.status, gatewayClassStatus, GetStatus)
 
 	referenceGrants := gatewaycommon.BuildReferenceGrants(gatewaycommon.ReferenceGrantsCollection(c.inputs.ReferenceGrants, opts))
 	gatewayListenerConflicts := gatewaycommon.GatewayListenerConflictCollection(
@@ -334,15 +334,15 @@ func (c *Controller) buildResourceCollections(opts krt.OptionsBuilder) {
 		DomainSuffix:       c.domainSuffix,
 	}
 	backendTLSStatus, backendTLSPolicies := BackendTLSPolicyCollection(backendTLSInputs, opts)
-	status.RegisterStatus(c.status, backendTLSStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+	status.RegisterStatus(c.status, backendTLSStatus, GetStatus)
 
 	agwResources, routeAttachments := c.buildAgwResources(gateways, referenceGrants, inferencePolicies, backendTLSPolicies, waypointBindings, opts)
 
 	gatewayFinalStatus := c.buildFinalGatewayStatus(gatewayInitialStatus, routeAttachments, opts)
-	status.RegisterStatus(c.status, gatewayFinalStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+	status.RegisterStatus(c.status, gatewayFinalStatus, GetStatus)
 
 	listenerSetFinalStatus := c.buildFinalListenerSetStatus(gateways, listenerSetIntialStatus, routeAttachments, opts)
-	status.RegisterStatus(c.status, listenerSetFinalStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+	status.RegisterStatus(c.status, listenerSetFinalStatus, GetStatus)
 
 	httpRoutesByInferencePool := krt.NewIndex(c.inputs.HTTPRoutes, "inferencepool-route", indexHTTPRouteByInferencePool)
 	inferencePoolStatus, _ := InferencePoolCollection(
@@ -354,7 +354,7 @@ func (c *Controller) buildResourceCollections(opts krt.OptionsBuilder) {
 		opts,
 	)
 	if features.EnableGatewayAPIInferenceExtension {
-		status.RegisterStatus(c.status, inferencePoolStatus, GetStatus, c.tagWatcher.AccessUnprotected())
+		status.RegisterStatus(c.status, inferencePoolStatus, GetStatus)
 	}
 
 	// TODO(jaellio): Source addresses from the ambientindex so the agentgateway proxies get the same
@@ -529,9 +529,9 @@ func (c *Controller) buildAddressCollections(opts krt.OptionsBuilder) krt.Collec
 		true,
 	)
 
-	inferencePoolsInfo := krt.NewCollection(inputs.InferencePools, inferencePoolBuilder(c.domainSuffix),
+	inferencePoolsInfo := krt.NewPointerCollection(inputs.InferencePools, inferencePoolBuilder(c.domainSuffix),
 		opts.WithName("InferencePools")...)
-	services = krt.JoinCollection([]krt.Collection[model.ServiceInfo]{services, inferencePoolsInfo}, krt.WithJoinUnchecked())
+	services = krt.JoinCollection([]krt.Collection[*model.ServiceInfo]{services, inferencePoolsInfo}, krt.WithJoinUnchecked())
 
 	nodeLocality := ambient.NodesCollection(inputs.Nodes, opts.WithName("NodeLocality")...)
 	workloads := builder.WorkloadsCollection(
@@ -539,8 +539,8 @@ func (c *Controller) buildAddressCollections(opts krt.OptionsBuilder) krt.Collec
 		nodeLocality, // NodeLocality,
 		meshConfig,
 		// Authz/Authn are not use for agentgateway, ignore
-		krt.NewStaticCollection[model.WorkloadAuthorization](nil, nil),
-		krt.NewStaticCollection[*securityclient.PeerAuthentication](nil, nil),
+		krt.NewIndex(krt.NewStaticCollection[model.WorkloadAuthorization](nil, nil), "byNS", func(model.WorkloadAuthorization) []string { return nil }),
+		krt.NewNamespaceIndex(krt.NewStaticCollection[*securityclient.PeerAuthentication](nil, nil)),
 		waypoints,
 		services,
 		inputs.WorkloadEntries,
@@ -551,11 +551,11 @@ func (c *Controller) buildAddressCollections(opts krt.OptionsBuilder) krt.Collec
 	)
 
 	// Build address collections
-	workloadAddresses := krt.MapCollection(workloads, func(t model.WorkloadInfo) Address {
-		return Address{Workload: &t}
+	workloadAddresses := krt.MapCollection(workloads, func(t *model.WorkloadInfo) Address {
+		return Address{Workload: t}
 	})
-	svcAddresses := krt.MapCollection(services, func(t model.ServiceInfo) Address {
-		return Address{Service: &t}
+	svcAddresses := krt.MapCollection(services, func(t *model.ServiceInfo) Address {
+		return Address{Service: t}
 	})
 
 	adpAddresses := krt.JoinCollection([]krt.Collection[Address]{svcAddresses, workloadAddresses}, opts.WithName("Addresses")...)
@@ -618,13 +618,27 @@ func (c *Controller) List(typ config.GroupVersionKind, namespace string) []confi
 
 func (c *Controller) SetStatusWrite(enabled bool, statusManager *status.Manager) {
 	if enabled && features.EnableGatewayAPIStatus && statusManager != nil {
-		var q status.Queue = statusManager.CreateGenericController(func(status status.Manipulator, context any) {
-			status.SetInner(context)
-		})
+		var q status.Queue = statusManager.CreateGenericController(updateStatus)
 		c.status.SetQueue(q)
 	} else {
 		c.status.UnsetQueue()
 	}
+}
+
+func updateStatus(s status.Manipulator, desired any) {
+	live, liveOK := s.Unwrap().(*gatewayv1.PolicyStatus)
+	wanted, desiredOK := desired.(*gatewayv1.PolicyStatus)
+	if liveOK && desiredOK && live != nil && wanted != nil {
+		// The desired status can contain stale entries from other controllers. Merge
+		// only our entries onto the current status at write time.
+		merged := wanted.DeepCopy()
+		ours := slices.Filter(merged.Ancestors, func(a gatewayv1.PolicyAncestorStatus) bool {
+			return a.ControllerName == constants.ManagedAgentgatewayController
+		})
+		merged.Ancestors = btlsMergeAncestors(constants.ManagedAgentgatewayController, live.Ancestors, ours)
+		desired = merged
+	}
+	s.SetInner(desired)
 }
 
 // Reconcile is called each time the `gatewayContext` may change. We use this to mark it as updated.
@@ -760,7 +774,6 @@ func (c *Controller) buildAgwResources(
 		c.inputs.TCPRoutes,
 		c.inputs.TLSRoutes,
 		routeInputs,
-		c.tagWatcher,
 		opts,
 	)
 
@@ -877,6 +890,9 @@ func (c *Controller) getProtocolAndTLSConfig(obj *GatewayListener) (api.Protocol
 		}
 		if len(obj.TLSInfo.CaCert) > 0 {
 			tlsConfig.Root = obj.TLSInfo.CaCert
+			if obj.TLSInfo.AllowInsecureFallback {
+				tlsConfig.MtlsMode = api.TLSConfig_ALLOW_INSECURE_FALLBACK
+			}
 		}
 	}
 

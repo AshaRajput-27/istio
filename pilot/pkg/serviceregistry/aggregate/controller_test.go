@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"go.uber.org/atomic"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 
 	meshconfig "istio.io/api/mesh/v1alpha1"
 	"istio.io/istio/pilot/pkg/model"
@@ -145,7 +146,7 @@ func TestServicesForMultiCluster(t *testing.T) {
 		},
 	}
 	for _, svc := range services {
-		if !reflect.DeepEqual(svc.ClusterVIPs.Addresses, ClusterVIPs[svc.Hostname]) {
+		if !apiequality.Semantic.DeepEqual(svc.ClusterVIPs.Addresses, ClusterVIPs[svc.Hostname]) {
 			t.Fatalf("Service %s ClusterVIPs actual %v, expected %v", svc.Hostname,
 				svc.ClusterVIPs.Addresses, ClusterVIPs[svc.Hostname])
 		}
@@ -164,7 +165,7 @@ func TestServicesForMultiCluster(t *testing.T) {
 		},
 	}
 	for _, svc := range services {
-		if !reflect.DeepEqual(svc.ClusterVIPs.Addresses, ClusterVIPs[svc.Hostname]) {
+		if !apiequality.Semantic.DeepEqual(svc.ClusterVIPs.Addresses, ClusterVIPs[svc.Hostname]) {
 			t.Fatalf("Service %s ClusterVIPs actual %v, expected %v", svc.Hostname,
 				svc.ClusterVIPs.Addresses, ClusterVIPs[svc.Hostname])
 		}
@@ -320,6 +321,130 @@ func TestAddRegistry(t *testing.T) {
 	}
 	if registry2Counter.Load() != 2 {
 		t.Errorf("cluster2 expected 2 event, but got %d", registry2Counter.Load())
+	}
+}
+
+// A service defined differently across clusters must merge the same way regardless of the order
+// the clusters were registered in.
+func TestKubeRegistryOrder(t *testing.T) {
+	const hostname = "istiod-remote.istio-system.svc.cluster.local"
+	kubeRegistry := func(id cluster.ID, address string, resolution model.Resolution) serviceregistry.Simple {
+		svc := mock.MakeService(mock.ServiceArgs{Hostname: hostname, Address: address, ClusterID: id})
+		svc.Resolution = resolution
+		return serviceregistry.Simple{
+			ProviderID:          provider.Kubernetes,
+			ClusterID:           id,
+			DiscoveryController: memory.NewServiceDiscovery(svc),
+		}
+	}
+	external := serviceregistry.Simple{
+		ProviderID:          provider.External,
+		ClusterID:           "cluster-a",
+		DiscoveryController: memory.NewServiceDiscovery(),
+	}
+	clusterA := kubeRegistry("cluster-a", "10.0.0.10", model.ClientSideLB)
+	clusterB := kubeRegistry("cluster-b", "0.0.0.0", model.Passthrough)
+	clusterC := kubeRegistry("cluster-c", "10.0.0.30", model.DNSLB)
+
+	cases := []struct {
+		name                      string
+		configCluster             cluster.ID
+		initialRegistries         []serviceregistry.Simple
+		wantOrder                 []cluster.ID
+		wantResolution            model.Resolution
+		update                    func(*Controller)
+		wantOrderAfterUpdate      []cluster.ID
+		wantResolutionAfterUpdate model.Resolution
+	}{
+		{
+			name:           "ordered by cluster ID",
+			configCluster:  "cluster-c",
+			wantOrder:      []cluster.ID{"cluster-a", "cluster-b"},
+			wantResolution: model.ClientSideLB,
+		},
+		{
+			name:           "config cluster first",
+			configCluster:  "cluster-b",
+			wantOrder:      []cluster.ID{"cluster-b", "cluster-a"},
+			wantResolution: model.Passthrough,
+		},
+		{
+			name:           "add config cluster",
+			configCluster:  "cluster-c",
+			wantOrder:      []cluster.ID{"cluster-a", "cluster-b"},
+			wantResolution: model.ClientSideLB,
+			update: func(ctrl *Controller) {
+				ctrl.AddRegistry(clusterC)
+			},
+			wantOrderAfterUpdate:      []cluster.ID{"cluster-c", "cluster-a", "cluster-b"},
+			wantResolutionAfterUpdate: model.DNSLB,
+		},
+		{
+			name:              "delete config cluster",
+			configCluster:     "cluster-b",
+			initialRegistries: []serviceregistry.Simple{clusterC},
+			wantOrder:         []cluster.ID{"cluster-b", "cluster-a", "cluster-c"},
+			wantResolution:    model.Passthrough,
+			update: func(ctrl *Controller) {
+				ctrl.DeleteRegistry(clusterB.Cluster(), clusterB.Provider())
+			},
+			wantOrderAfterUpdate:      []cluster.ID{"cluster-a", "cluster-c"},
+			wantResolutionAfterUpdate: model.ClientSideLB,
+		},
+	}
+	checkRegistryOrder := func(t *testing.T, ctrl *Controller, want []cluster.ID) {
+		t.Helper()
+		registries := ctrl.GetRegistries()
+		if len(registries) != len(want)+1 || registries[len(want)].Provider() != provider.External {
+			t.Fatalf("expected %d Kubernetes registries followed by the external registry, got %v", len(want), registries)
+		}
+		for i, id := range want {
+			r := registries[i]
+			if r.Provider() != provider.Kubernetes || r.Cluster() != id {
+				t.Errorf("registry %d = %s/%s, want %s/%s", i, r.Provider(), r.Cluster(), provider.Kubernetes, id)
+			}
+		}
+	}
+	checkResolution := func(t *testing.T, ctrl *Controller, want model.Resolution) {
+		t.Helper()
+		svc := ctrl.GetService(hostname)
+		if svc == nil {
+			t.Fatalf("GetService: expected service %s", hostname)
+		}
+		if got := svc.Resolution; got != want {
+			t.Errorf("GetService: expected resolution %v, got %v", want, got)
+		}
+		services := ctrl.Services()
+		if len(services) != 1 {
+			t.Fatalf("expected 1 service, got %d", len(services))
+		}
+		if got := services[0].Resolution; got != want {
+			t.Errorf("Services: expected resolution %v, got %v", want, got)
+		}
+	}
+	for _, tt := range cases {
+		for _, added := range [][]serviceregistry.Simple{{clusterA, clusterB}, {clusterB, clusterA}} {
+			t.Run(fmt.Sprintf("%s/added %s then %s", tt.name, added[0].ClusterID, added[1].ClusterID), func(t *testing.T) {
+				ctrl := NewController(Options{ConfigClusterID: tt.configCluster})
+				ctrl.AddRegistry(external)
+				for _, r := range tt.initialRegistries {
+					ctrl.AddRegistry(r)
+				}
+				for _, r := range added {
+					ctrl.AddRegistry(r)
+				}
+
+				checkRegistryOrder(t, ctrl, tt.wantOrder)
+				checkResolution(t, ctrl, tt.wantResolution)
+				if tt.update != nil {
+					t.Run("after update", func(t *testing.T) {
+						tt.update(ctrl)
+						checkRegistryOrder(t, ctrl, tt.wantOrderAfterUpdate)
+						checkResolution(t, ctrl, tt.wantResolutionAfterUpdate)
+					})
+				}
+			})
+		}
 	}
 }
 
@@ -764,13 +889,13 @@ func TestMergeServiceWithSameTrustDomain(t *testing.T) {
 		"cluster-1": {"10.1.0.1"},
 		"cluster-2": {"10.2.0.1"},
 	}
-	if !reflect.DeepEqual(mergedSvc.ClusterVIPs.Addresses, expectedClusterVIPs) {
+	if !apiequality.Semantic.DeepEqual(mergedSvc.ClusterVIPs.Addresses, expectedClusterVIPs) {
 		t.Errorf("ClusterVIPs mismatch.\nGot: %v\nWant: %v",
 			mergedSvc.ClusterVIPs.Addresses, expectedClusterVIPs)
 	}
 
 	expectedServiceAccounts := []string{"spiffe://cluster.local/ns/default/sa/test-sa"}
-	if !reflect.DeepEqual(mergedSvc.ServiceAccounts, expectedServiceAccounts) {
+	if !apiequality.Semantic.DeepEqual(mergedSvc.ServiceAccounts, expectedServiceAccounts) {
 		t.Errorf("ServiceAccounts mismatch.\nGot: %v\nWant: %v",
 			mergedSvc.ServiceAccounts, expectedServiceAccounts)
 	}
@@ -820,7 +945,7 @@ func TestMergeServiceWithDistinctTrustDomains(t *testing.T) {
 		"cluster-east": {"10.1.0.1"},
 		"cluster-west": {"10.2.0.1"},
 	}
-	if !reflect.DeepEqual(mergedSvc.ClusterVIPs.Addresses, expectedClusterVIPs) {
+	if !apiequality.Semantic.DeepEqual(mergedSvc.ClusterVIPs.Addresses, expectedClusterVIPs) {
 		t.Errorf("ClusterVIPs mismatch.\nGot: %v\nWant: %v",
 			mergedSvc.ClusterVIPs.Addresses, expectedClusterVIPs)
 	}
@@ -829,7 +954,7 @@ func TestMergeServiceWithDistinctTrustDomains(t *testing.T) {
 		"spiffe://mesh.east/ns/default/sa/test-sa",
 		"spiffe://mesh.west/ns/default/sa/test-sa",
 	}
-	if !reflect.DeepEqual(mergedSvc.ServiceAccounts, expectedServiceAccounts) {
+	if !apiequality.Semantic.DeepEqual(mergedSvc.ServiceAccounts, expectedServiceAccounts) {
 		t.Errorf("ServiceAccounts mismatch.\nGot: %v\nWant: %v",
 			mergedSvc.ServiceAccounts, expectedServiceAccounts)
 	}

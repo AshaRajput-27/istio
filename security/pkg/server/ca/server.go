@@ -25,6 +25,7 @@ import (
 
 	pb "istio.io/api/security/v1alpha1"
 	"istio.io/istio/pilot/pkg/features"
+	"istio.io/istio/pkg/config/mesh"
 	"istio.io/istio/pkg/kube/multicluster"
 	"istio.io/istio/pkg/log"
 	"istio.io/istio/pkg/security"
@@ -126,9 +127,10 @@ func (s *Server) CreateCertificate(ctx context.Context, request *pb.IstioCertifi
 		respCertChain, signErr = s.ca.SignWithCertChain([]byte(request.Csr), certOpts)
 	}
 	if signErr != nil {
-		serverCaLog.Errorf("CSR signing error: %v", signErr.Error())
-		s.monitoring.GetCertSignError(signErr.(*caerror.Error).ErrorType()).Increment()
-		return nil, status.Errorf(signErr.(*caerror.Error).HTTPErrorCode(), "CSR signing error (%v)", signErr.(*caerror.Error))
+		caErr := signErr.(*caerror.Error)
+		serverCaLog.Errorf("CSR signing error: %v", caErr)
+		s.monitoring.GetCertSignError(caErr.ErrorType()).Increment()
+		return nil, status.Error(caErr.HTTPErrorCode(), "CSR signing error")
 	}
 	if certSigner == "" {
 		respCertChain = []string{string(cert)}
@@ -193,6 +195,7 @@ func (s *Server) Register(grpcServer *grpc.Server) {
 func New(
 	ca CertificateAuthority,
 	ttl time.Duration,
+	meshHolder mesh.Holder,
 	authenticators []security.Authenticator,
 	controller multicluster.ComponentBuilder,
 ) (*Server, error) {
@@ -211,7 +214,7 @@ func New(
 	if len(features.CATrustedNodeAccounts) > 0 {
 		// TODO: do we need some way to delayed readiness until this is synced? Probably
 		// Worst case is we deny some requests though which are retried
-		server.nodeAuthorizer = NewMulticlusterNodeAuthenticator(features.CATrustedNodeAccounts, controller)
+		server.nodeAuthorizer = NewMulticlusterNodeAuthenticator(features.CATrustedNodeAccounts, meshHolder, controller)
 	}
 	return server, nil
 }

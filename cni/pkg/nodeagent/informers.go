@@ -138,7 +138,7 @@ func (s *InformerHandlers) GetPodIfAmbientEnabled(podName, podNamespace string) 
 	if pod == nil {
 		return nil, fmt.Errorf("failed to find pod %v", ns)
 	}
-	if s.enablementSelector.Matches(pod.Labels, pod.Annotations, ns.Labels) {
+	if s.enablementSelector.Matches(pod, ns.Labels) {
 		return pod, nil
 	}
 	return nil, nil
@@ -148,6 +148,9 @@ func (s *InformerHandlers) Start() {
 	// Wait for all events to be queued
 	kube.WaitForCacheSync("informer", s.ctx.Done(), s.pods.HasSynced, s.namespaces.HasSynced)
 	go s.queue.Run(s.ctx.Done())
+	if ReconcileEnrollmentInterval > 0 {
+		go s.enqueueEnrollmentChecks(ReconcileEnrollmentInterval)
+	}
 	// Note that we are explicitly *not* doing
 	// 'kube.WaitForCacheSync("informer queue", s.ctx.Done(), s.queue.HasSynced)'
 	// here, because we cannot successfully process the event queue until a ztunnel connects.
@@ -211,7 +214,39 @@ func (s *InformerHandlers) isNamespaceExcluded(namespace string) bool {
 	return excluded
 }
 
+// enrollmentCheck is the periodic enrollment check. It goes through the event queue, so it never runs
+// alongside the informer adding a pod to the mesh or removing one from it.
+type enrollmentCheck struct{}
+
+func (s *InformerHandlers) podsToKeepEnrolled() []*corev1.Pod {
+	return slices.Filter(s.GetActiveAmbientPodSnapshot(), func(pod *corev1.Pod) bool {
+		ns := s.namespaces.Get(pod.Namespace, "")
+		return ns != nil && s.enablementSelector.Matches(pod, ns.Labels) && !s.isNamespaceExcluded(pod.Namespace)
+	})
+}
+
+func (s *InformerHandlers) enqueueEnrollmentChecks(interval time.Duration) {
+	log.Infof("checking ambient enrollment every %s", interval)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			s.queue.Add(enrollmentCheck{})
+		}
+	}
+}
+
 func (s *InformerHandlers) reconcile(input any) error {
+	if _, ok := input.(enrollmentCheck); ok {
+		// Not returned for a retry: the next check covers whatever this one could not fix.
+		if err := s.dataplane.ReconcileEnrollment(s.ctx, s.podsToKeepEnrolled()); err != nil {
+			log.Errorf("failed to reconcile ambient enrollment: %v", err)
+		}
+		return nil
+	}
 	event := input.(controllers.Event)
 
 	defer EventTotals.With(eventTypeTag.Value(event.Event.String())).Increment()
@@ -255,8 +290,10 @@ func (s *InformerHandlers) reconcilePod(input any) error {
 	log := log.WithLabels("ns", latestEventPod.Namespace, "name", latestEventPod.Name)
 
 	ns := s.namespaces.Get(latestEventPod.Namespace, "")
-	if ns == nil {
-		log.Errorf("failed to find namespace %v, skipping this event", ns)
+	// A pod and its namespace can be deleted together, so the namespace may already be
+	// gone from the cache when the pod delete arrives. Deletes must still clean up.
+	if ns == nil && event.Event != controllers.EventDelete {
+		log.Errorf("failed to find namespace %v, skipping this event", latestEventPod.Namespace)
 		return nil
 	}
 
@@ -289,7 +326,7 @@ func (s *InformerHandlers) reconcilePod(input any) error {
 		oldPod := event.Old.(*corev1.Pod)
 		isEnrolled := util.PodFullyEnrolled(currentPod)
 		isPartiallyEnrolled := util.PodPartiallyEnrolled(currentPod)
-		matchesSelector := s.enablementSelector.Matches(currentPod.Labels, currentPod.Annotations, ns.Labels)
+		matchesSelector := s.enablementSelector.Matches(currentPod, ns.Labels)
 		namespaceExcluded := s.isNamespaceExcluded(currentPod.Namespace)
 		shouldBeEnabled := matchesSelector && !namespaceExcluded
 		isTerminated := kube.CheckPodTerminal(currentPod)
@@ -340,6 +377,13 @@ func (s *InformerHandlers) reconcilePod(input any) error {
 			if len(podIPs) > 0 && !slices.EqualUnordered(podIPs, util.GetPodIPsIfPresent(oldPod)) {
 				if err := s.dataplane.SyncHostProbeIPSet(currentPod, podIPs); err != nil {
 					log.Warnf("failed to sync host probe ipset for enrolled pod, will retry: %v", err)
+					return err
+				}
+				// A new pod IP is the observable side of a replaced sandbox: the pod keeps its UID,
+				// so nothing else reports that the network namespace this pod was enrolled in - and
+				// with it its redirection rules and its ztunnel proxy - is gone.
+				if err := s.dataplane.ReconcileEnrollment(s.ctx, []*corev1.Pod{currentPod}); err != nil {
+					log.Warnf("failed to reconcile enrollment for pod, will retry: %v", err)
 					return err
 				}
 			}
@@ -399,9 +443,13 @@ func (s *InformerHandlers) reconcilePod(input any) error {
 		// we *do not* want to check the cache for the pod - because it (probably)
 		// won't be there anymore. So for this case *alone*, we check the most recent
 		// pod information from the triggering event.
+		var nsLabels map[string]string
+		if ns != nil {
+			nsLabels = ns.Labels
+		}
 		if util.PodFullyEnrolled(latestEventPod) ||
 			util.PodPartiallyEnrolled(latestEventPod) ||
-			s.enablementSelector.Matches(latestEventPod.Labels, latestEventPod.Annotations, ns.Labels) {
+			s.enablementSelector.Matches(latestEventPod, nsLabels) {
 			log.Debugf("pod is deleted and was or should be captured, removing from ztunnel")
 			if err := s.dataplane.RemovePodFromMesh(s.ctx, latestEventPod, true); err != nil {
 				log.Warnf("Unable to send pod to ztunnel for removal. Will retry. RemovePodFrmMesh returned: %v", err)
